@@ -37,7 +37,7 @@ if TYPE_CHECKING:
     from GeorgDesktop import GeorgAppController
 
 # >>> ЗАМЕНИ на свой репозиторий вида "ТвойНик/GeorgDesktop". Пока тут заглушка — проверка обновлений выключена.
-GITHUB_REPO = "rectusik/GeorgDesktop"
+GITHUB_REPO = "rectusik/GeorgDesktop-Game"
 
 API_URL = "https://api.github.com/repos/{repo}/releases/latest"
 ALLOWED_HOSTS = ("https://github.com/", "https://api.github.com/", "https://objects.githubusercontent.com/",
