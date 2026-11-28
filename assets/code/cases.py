@@ -1,0 +1,776 @@
+"""Кейсы и ежедневные квесты Георга.
+
+• CasesWindow — окно «📦 Кейсы и квесты»: 3 ежедневных квеста с прогрессом и кнопка «Открыть кейс».
+• CaseOpenWindow — открытие кейса в стиле Brawl Stars: ящик (QPainter) трясётся, светится цветом
+  редкости текущей награды, обводится рамкой редкости и раскрывается по клику. Обычно 3 награды,
+  редко 4, очень редко 5 (счётчик убывает). Перед мощной наградой (эпик и выше) ящик мигает белым.
+
+Всё неблокирующее: анимации — только QTimer (16 мс, работает лишь пока окно видно), без exec()/sleep.
+Награды определяются сразу при открытии кейса (кейс уже списан): закрытие окна не даёт «переролла» —
+нераскрытые награды выдаются при закрытии. Прогресс квестов и счётчик кейсов хранит pet.py (save.json).
+
+Файл кладётся рядом с games.py / ui.py (assets/code/).
+"""
+
+from __future__ import annotations
+
+import math
+import random
+import time
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+from PyQt6.QtCore import QPointF, QRectF, Qt, QTimer, pyqtSignal
+from PyQt6.QtGui import (
+    QColor,
+    QFont,
+    QLinearGradient,
+    QPainter,
+    QPen,
+    QPolygonF,
+    QRadialGradient,
+)
+from PyQt6.QtWidgets import (
+    QHBoxLayout,
+    QLabel,
+    QProgressBar,
+    QPushButton,
+    QVBoxLayout,
+    QWidget,
+)
+
+from games import CASINO_BOOSTER_BONUS_SEC, _PanelWindow
+from pet import QUEST_REWARD_CASES
+from skins_data import CASINO_SKIN_RARITY_WEIGHTS, RARITIES, SKINS_BY_ID, casino_drop_pool
+
+if TYPE_CHECKING:
+    from games import GameController
+    from pet import GeorgPetState
+
+# --- Таблица наград ---
+
+CASE_REWARDS_PER_CASE = 3  # обычное число наград
+# Сколько наград в кейсе: обычно 3, редко 4, очень редко 5.
+CASE_COUNT_WEIGHTS: dict[int, int] = {3: 88, 4: 10, 5: 2}
+# Шанс, что вместо опыта в ячейке выпадет «особая» награда (особенно в 3-й и дальше).
+CASE_EXTRA_CHANCE: tuple[float, ...] = (0.06, 0.12, 0.30, 0.32, 0.34)
+# «Мощность» награды для белых вспышек перед раскрытием (0 — без вспышек).
+POWER_BY_RARITY: dict[str, int] = {"epic": 1, "mythic": 2, "legendary": 3, "ultra": 3}
+# Какая именно особая награда (скин участвует, только если есть неполученные скины дроп-пула).
+CASE_EXTRA_WEIGHTS: dict[str, int] = {"gm": 44, "spins": 26, "booster": 25, "skin": 5}
+CASE_GM_WEIGHTS: dict[int, int] = {1: 50, 2: 28, 3: 14, 4: 6, 5: 2}  # ЗМ: 1–5
+CASE_SPIN_WEIGHTS: dict[int, int] = {1: 80, 2: 20}  # спины казино
+CASE_BOOSTER_WEIGHTS: dict[tuple[int, int], int] = {(2, 300): 60, (3, 300): 28, (4, 300): 12}  # (x, секунд)
+# Опыт 1–100: вес ~ x^-1.4 — чем больше XP, тем реже (≈87% — 1–20, ≈8% — 21–50, ≈5% — 51–100).
+CASE_XP_EXPONENT = 1.4
+_XP_VALUES = list(range(1, 101))
+_XP_WEIGHTS = [x ** -CASE_XP_EXPONENT for x in _XP_VALUES]
+
+
+@dataclass
+class CaseReward:
+    kind: str  # "xp" | "gm" | "spins" | "booster" | "skin"
+    rarity: str  # ключ из skins_data.RARITIES — цвет свечения ящика
+    emoji: str
+    amount: int = 0  # XP / ЗМ / спины
+    mult: int = 0  # бустер: множитель
+    secs: int = 0  # бустер: длительность
+    skin_id: str | None = None
+    granted: bool = False
+    summary: str = ""  # короткая строка «⭐ +12 XP» (заполняется при выдаче)
+
+
+def _plural(n: int, one: str, few: str, many: str) -> str:
+    if 11 <= n % 100 <= 14:
+        return many
+    last = n % 10
+    if last == 1:
+        return one
+    if 2 <= last <= 4:
+        return few
+    return many
+
+
+def _xp_rarity(amount: int) -> str:
+    if amount <= 20:
+        return "common"
+    if amount <= 50:
+        return "rare"
+    if amount <= 80:
+        return "epic"
+    return "mythic"
+
+
+def _xp_reward(amount: int) -> CaseReward:
+    return CaseReward("xp", _xp_rarity(amount), "⭐" if amount <= 50 else "🌟", amount=amount)
+
+
+def _roll_skin(pet: "GeorgPetState", rng: random.Random, reserved: set[str]) -> CaseReward | None:
+    """Неполученный скин из дроп-пула (как в казино: только покупные), редкость — по весам."""
+    candidates = [s for s in casino_drop_pool() if s.skin_id not in pet.owned_skins and s.skin_id not in reserved]
+    by_rarity: dict[str, list] = {}
+    for skin in candidates:
+        if skin.rarity in CASINO_SKIN_RARITY_WEIGHTS:
+            by_rarity.setdefault(skin.rarity, []).append(skin)
+    if not by_rarity:
+        return None
+    rarities = list(by_rarity)
+    rarity = rng.choices(rarities, weights=[CASINO_SKIN_RARITY_WEIGHTS[r] for r in rarities], k=1)[0]
+    skin = rng.choice(by_rarity[rarity])
+    reserved.add(skin.skin_id)  # один и тот же скин дважды за кейс не выпадет
+    return CaseReward("skin", skin.rarity, skin.emoji, skin_id=skin.skin_id)
+
+
+def _roll_extra(pet: "GeorgPetState", rng: random.Random, reserved: set[str]) -> CaseReward:
+    kinds = list(CASE_EXTRA_WEIGHTS)
+    kind = rng.choices(kinds, weights=[CASE_EXTRA_WEIGHTS[k] for k in kinds], k=1)[0]
+    if kind == "skin":
+        skin_reward = _roll_skin(pet, rng, reserved)
+        if skin_reward is not None:
+            return skin_reward
+        kind = "gm"  # скинов не осталось — вместо него ЗМ
+    if kind == "spins":
+        n = rng.choices(list(CASE_SPIN_WEIGHTS), weights=list(CASE_SPIN_WEIGHTS.values()), k=1)[0]
+        return CaseReward("spins", "rare" if n == 1 else "epic", "🎟", amount=n)
+    if kind == "booster":
+        mult, secs = rng.choices(list(CASE_BOOSTER_WEIGHTS), weights=list(CASE_BOOSTER_WEIGHTS.values()), k=1)[0]
+        rarity = {2: "epic", 3: "mythic"}.get(mult, "legendary")
+        return CaseReward("booster", rarity, "⚡", mult=mult, secs=secs)
+    n = rng.choices(list(CASE_GM_WEIGHTS), weights=list(CASE_GM_WEIGHTS.values()), k=1)[0]
+    rarity = {1: "rare", 2: "epic", 3: "mythic"}.get(n, "legendary")
+    return CaseReward("gm", rarity, "🍊", amount=n)
+
+
+def roll_case_rewards(pet: "GeorgPetState", rng: random.Random | None = None) -> list[CaseReward]:
+    """Награды кейса (обычно 3, редко 4, очень редко 5). Основная — опыт 1–100; особые (ЗМ, спины,
+    бустер, скин) — реже, чаще в 3-й и следующих ячейках."""
+    rng = rng or random
+    reserved: set[str] = set()
+    rewards: list[CaseReward] = []
+    count = rng.choices(list(CASE_COUNT_WEIGHTS), weights=list(CASE_COUNT_WEIGHTS.values()), k=1)[0]
+    for slot in range(count):
+        chance = CASE_EXTRA_CHANCE[min(slot, len(CASE_EXTRA_CHANCE) - 1)]
+        if rng.random() < chance:
+            rewards.append(_roll_extra(pet, rng, reserved))
+        else:
+            rewards.append(_xp_reward(rng.choices(_XP_VALUES, weights=_XP_WEIGHTS, k=1)[0]))
+    if not any(r.kind == "xp" for r in rewards):  # в каждом кейсе есть опыт
+        rewards[0] = _xp_reward(rng.choices(_XP_VALUES, weights=_XP_WEIGHTS, k=1)[0])
+    return rewards
+
+
+def grant_reward(pet: "GeorgPetState", reward: CaseReward) -> str:
+    """Выдаёт награду и возвращает текст для окна (у опыта — со строкой прогресса до уровня)."""
+    reward.granted = True
+    if reward.kind == "xp":
+        gain = round(reward.amount * pet.xp_multiplier)
+        pet.add_xp(reward.amount)  # через add_xp: работает бустер, уровни и ЗМ за уровень
+        boost = f" (бустер x{pet.xp_multiplier})" if pet.xp_multiplier > 1 else ""
+        reward.summary = f"{reward.emoji} +{gain} XP{boost}"
+        return pet.with_xp_progress(reward.summary)
+
+    if reward.kind == "gm":
+        n = reward.amount
+        pet.golden_tangerines += n
+        word = _plural(n, "Золотой мандарин", "Золотых мандарина", "Золотых мандаринов")
+        reward.summary = f"🍊 +{n} {word}"
+        if pet.on_stats_refresh:
+            pet.on_stats_refresh()
+        return f"{reward.summary}\nВсего: {pet.golden_tangerines} шт."
+
+    if reward.kind == "spins":
+        n = reward.amount
+        pet.casino_spins_left += n
+        reward.summary = f"🎟 +{n} {_plural(n, 'спин', 'спина', 'спинов')} казино"
+        return f"{reward.summary}\nСпинов: {pet.casino_spins_left}"
+
+    if reward.kind == "booster":
+        mult, secs = reward.mult, reward.secs
+        if pet.xp_multiplier >= mult and pet.booster_timer.isActive():
+            bonus = CASINO_BOOSTER_BONUS_SEC.get(mult, 60)  # бустер не хуже выпавшего -> продлеваем
+            left = math.ceil(pet.booster_timer.remainingTime() / 1000)
+            cur = pet.xp_multiplier
+            pet.activate_booster(cur, left + bonus)
+            total = left + bonus
+            reward.summary = f"⏱ Бустер x{cur} продлён на {bonus // 60} мин"
+            return f"{reward.summary}\nОсталось: {total // 60}:{total % 60:02d}"
+        pet.activate_booster(mult, secs)
+        reward.summary = f"⚡ Бустер опыта x{mult} на {secs // 60} мин"
+        return reward.summary
+
+    skin = SKINS_BY_ID.get(reward.skin_id or "")
+    if skin is not None and pet.grant_skin(skin.skin_id):
+        rarity = RARITIES[skin.rarity]
+        reward.summary = f"🎁 Скин {skin.emoji} «{skin.title}»"
+        if pet.on_toast:
+            pet.on_toast(f"🎁 Из кейса выпал скин «{skin.title}» ({rarity.title})!")
+        return f"🎁 СКИН! {skin.emoji} «{skin.title}»\nОн уже в «Выбрать скин»!"
+    # скин внезапно уже есть (например, ивент) — не теряем награду молча
+    pet.golden_tangerines += 2
+    reward.summary = "🍊 +2 Золотых мандарина (скин уже был)"
+    if pet.on_stats_refresh:
+        pet.on_stats_refresh()
+    return f"{reward.summary}\nВсего: {pet.golden_tangerines} шт."
+
+
+# --- Ящик (QPainter) ---
+
+
+class CaseBoxWidget(QWidget):
+    """Интерактивный ящик: покой -> тряска со свечением -> вспышка/раскрытие -> покой/готово."""
+
+    opened = pyqtSignal()  # тряска закончилась: окно раскрывает следующую награду
+    finished_all = pyqtSignal()  # последняя награда раскрыта и вспышка закончилась
+
+    SHAKE_S = 1.0
+    BURST_S = 1.0
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setFixedSize(320, 300)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.phase = "idle"  # idle | shake | burst | done
+        self.phase_t = 0.0
+        self.remaining = CASE_REWARDS_PER_CASE
+        self.glow = QColor(RARITIES["common"].color)
+        self.glow2 = QColor(RARITIES["common"].color2)
+        self.reward_emoji = ""
+        self.power = 0  # 0..3: насколько мощная награда впереди (белые вспышки)
+        self._particles: list[list[float]] = []  # x, y, vx, vy, жизнь, макс. жизнь, размер
+        self._last = time.monotonic()
+        self._clock = 0.0
+        self._timer = QTimer(self)
+        self._timer.setInterval(16)
+        self._timer.timeout.connect(self._tick)
+
+    # --- Управление ---
+
+    def set_glow(self, rarity_key: str) -> None:
+        rarity = RARITIES[rarity_key]
+        self.glow = QColor(rarity.color)
+        self.glow2 = QColor(rarity.color2)
+        self.power = POWER_BY_RARITY.get(rarity_key, 0)
+
+    def trigger(self) -> bool:
+        """Клик: запускает тряску. False — сейчас нельзя (уже трясётся / награды кончились)."""
+        if self.phase != "idle" or self.remaining <= 0:
+            return False
+        self.phase = "shake"
+        self.phase_t = 0.0
+        self.reward_emoji = ""
+        return True
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.trigger()
+        event.accept()
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self._last = time.monotonic()
+        self._timer.start()
+
+    def hideEvent(self, event) -> None:
+        self._timer.stop()
+        super().hideEvent(event)
+
+    # --- Анимация ---
+
+    def _spawn_burst(self) -> None:
+        cx, cy = self.width() / 2, self.height() * 0.52
+        for _ in range(46):
+            ang = random.uniform(0, math.tau)
+            speed = random.uniform(120, 380)
+            life = random.uniform(0.6, 1.1)
+            self._particles.append(
+                [cx, cy, math.cos(ang) * speed, math.sin(ang) * speed - 120, life, life, random.uniform(3, 7)]
+            )
+
+    def _tick(self) -> None:
+        now = time.monotonic()
+        dt = min(0.05, max(0.0, now - self._last))
+        self._last = now
+        self._clock += dt
+        self.phase_t += dt
+
+        if self.phase == "shake" and self.phase_t >= self.SHAKE_S:
+            self.phase = "burst"
+            self.phase_t = 0.0
+            self._spawn_burst()
+            self.opened.emit()
+        elif self.phase == "burst" and self.phase_t >= self.BURST_S:
+            self.phase_t = 0.0
+            if self.remaining <= 0:
+                self.phase = "done"
+                self.finished_all.emit()
+            else:
+                self.phase = "idle"
+                self.reward_emoji = ""
+
+        alive: list[list[float]] = []
+        for part in self._particles:
+            part[4] -= dt
+            if part[4] <= 0:
+                continue
+            part[3] += 520 * dt  # гравитация
+            part[0] += part[2] * dt
+            part[1] += part[3] * dt
+            alive.append(part)
+        self._particles = alive
+        self.update()
+
+    # --- Рисование ---
+
+    def _glow_intensity(self) -> float:
+        if self.phase == "shake":
+            return min(1.0, self.phase_t / self.SHAKE_S)
+        if self.phase == "burst":
+            return max(0.35, 1.0 - 0.65 * self.phase_t / self.BURST_S)
+        if self.phase == "done":
+            return 0.25
+        return 0.12 + 0.05 * math.sin(self._clock * 2.4)
+
+    def paintEvent(self, event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+        w, h = float(self.width()), float(self.height())
+        cx, cy = w / 2, h * 0.58
+
+        # Свечение цвета редкости текущей награды
+        inten = self._glow_intensity()
+        grad = QRadialGradient(QPointF(cx, cy - 10), 170.0)
+        c1 = QColor(self.glow)
+        c1.setAlpha(int(235 * inten))
+        c2 = QColor(self.glow2)
+        c2.setAlpha(int(110 * inten))
+        c3 = QColor(self.glow)
+        c3.setAlpha(0)
+        grad.setColorAt(0.0, c1)
+        grad.setColorAt(0.45, c2)
+        grad.setColorAt(1.0, c3)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(grad)
+        p.drawEllipse(QPointF(cx, cy - 10), 170.0, 150.0)
+
+        # Луч из ящика в момент раскрытия
+        if self.phase == "burst":
+            beam_a = max(0.0, 1.0 - self.phase_t / (self.BURST_S * 0.8))
+            beam = QLinearGradient(QPointF(cx, cy - 40), QPointF(cx, 0))
+            top = QColor(self.glow2)
+            top.setAlpha(0)
+            bot = QColor(self.glow2)
+            bot.setAlpha(int(200 * beam_a))
+            beam.setColorAt(0.0, bot)
+            beam.setColorAt(1.0, top)
+            p.setBrush(beam)
+            p.drawPolygon(QPolygonF([QPointF(cx - 46, cy - 40), QPointF(cx + 46, cy - 40), QPointF(cx + 120, 0), QPointF(cx - 120, 0)]))
+
+        # Сам ящик (тряска / подпрыгивание / лёгкое «дыхание»)
+        p.save()
+        p.translate(cx, cy)
+        if self.phase == "shake":
+            k = min(1.0, self.phase_t / self.SHAKE_S)
+            p.translate(math.sin(self.phase_t * 85) * (2 + 6 * k), math.sin(self.phase_t * 61) * 2 * k)
+            p.rotate(math.sin(self.phase_t * 56) * (3 + 9 * k))
+            s = 1.0 + 0.05 * k * math.sin(self.phase_t * 30)
+            p.scale(s, s)
+        elif self.phase == "burst":
+            pop = math.sin(min(1.0, self.phase_t / 0.3) * math.pi)
+            p.scale(1.0 + 0.14 * pop, 1.0 + 0.14 * pop)
+        else:
+            p.translate(0.0, math.sin(self._clock * 2.2) * 3.0)
+        self._draw_box(p)
+        p.restore()
+
+        # Белые вспышки («сейчас будет что-то мощное»): мигание в конце тряски и яркая вспышка при раскрытии
+        flash = self._white_flash()
+        if flash > 0.0:
+            fg = QRadialGradient(QPointF(cx, cy - 10), 155.0)  # гаснет до краёв виджета
+            fg.setColorAt(0.0, QColor(255, 255, 255, int(255 * min(1.0, flash))))
+            fg.setColorAt(0.6, QColor(255, 255, 255, int(140 * min(1.0, flash))))
+            fg.setColorAt(1.0, QColor(255, 255, 255, 0))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(fg)
+            p.drawRect(self.rect())
+
+        # Выпавшая награда над ящиком
+        if self.reward_emoji and self.phase == "burst":
+            t = self.phase_t / self.BURST_S
+            rise = 70 * (1 - (1 - min(1.0, t * 2.2)) ** 3)
+            pop = 1.0 + 0.35 * math.sin(min(1.0, t * 2.5) * math.pi)
+            font = QFont()
+            font.setPointSizeF(40 * pop)
+            p.setFont(font)
+            p.setPen(QColor(255, 255, 255, int(255 * (1.0 - max(0.0, t - 0.75) * 4))))
+            p.drawText(QRectF(0, cy - 150 - rise, w, 80), Qt.AlignmentFlag.AlignCenter, self.reward_emoji)
+
+        # Частицы
+        p.setPen(Qt.PenStyle.NoPen)
+        for x, y, _vx, _vy, life, life_max, size in self._particles:
+            col = QColor(self.glow2 if int(size) % 2 else self.glow)
+            col.setAlpha(int(255 * max(0.0, life / life_max)))
+            p.setBrush(col)
+            p.drawEllipse(QPointF(x, y), size, size)
+
+        # Счётчик оставшихся наград
+        badge = QPointF(w - 40, 40)
+        p.setBrush(QColor(20, 20, 40, 230))
+        border = QColor(self.glow2 if self.remaining > 0 else QColor("#7CFC00"))
+        p.setPen(QPen(border, 3))
+        p.drawEllipse(badge, 26.0, 26.0)
+        font = QFont()
+        font.setBold(True)
+        font.setPointSize(18)
+        p.setFont(font)
+        p.setPen(QColor("#FFFFFF"))
+        p.drawText(QRectF(badge.x() - 26, badge.y() - 26, 52, 52), Qt.AlignmentFlag.AlignCenter, str(self.remaining) if self.remaining > 0 else "✓")
+        p.end()
+
+    def _white_flash(self) -> float:
+        if self.power <= 0:
+            return 0.0
+        if self.phase == "shake":
+            k = self.phase_t / self.SHAKE_S
+            if k < 0.35:
+                return 0.0
+            x = (k - 0.35) / 0.65
+            pulse = max(0.0, math.sin(x * (2 + self.power) * math.pi)) ** 2  # 3–5 морганий
+            return pulse * (0.35 + 0.18 * self.power) * (0.5 + 0.5 * x)
+        if self.phase == "burst":
+            t = self.phase_t / 0.3
+            if t < 1.0:
+                return (1.0 - t) * min(1.0, 0.6 + 0.15 * self.power)
+        return 0.0
+
+    def _draw_outline(self, p: QPainter) -> None:
+        """Обводка цвета редкости вокруг ящика (в тряске и при раскрытии)."""
+        inten = self._glow_intensity()
+        rect = QRectF(-90, -64, 180, 162)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        for width, alpha in ((16, 40), (10, 75), (6, 130)):
+            col = QColor(self.glow2)
+            col.setAlpha(int(alpha * inten))
+            pen = QPen(col, width)
+            pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+            p.setPen(pen)
+            p.drawRoundedRect(rect, 20, 20)
+        core = QColor(self.glow)
+        core.setAlpha(int(255 * min(1.0, inten * 1.2)))
+        p.setPen(QPen(core, 3))
+        p.drawRoundedRect(rect, 20, 20)
+
+    def _lid_open_amount(self) -> float:
+        if self.phase != "burst":
+            return 0.0
+        t = self.phase_t / self.BURST_S
+        if t < 0.15:
+            return t / 0.15
+        if t < 0.7:
+            return 1.0
+        return max(0.0, 1.0 - (t - 0.7) / 0.3)
+
+    def _draw_box(self, p: QPainter) -> None:
+        gold = QColor("#FFD36B")
+        gold_dark = QColor("#B8860B")
+        # корпус
+        body = QRectF(-78, -6, 156, 92)
+        g = QLinearGradient(body.topLeft(), body.bottomLeft())
+        g.setColorAt(0.0, QColor("#7A46B8"))
+        g.setColorAt(1.0, QColor("#3B2168"))
+        p.setPen(QPen(gold_dark, 3))
+        p.setBrush(g)
+        p.drawRoundedRect(body, 10, 10)
+        # золотые полосы
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(gold)
+        for bx in (-60, 48):
+            p.drawRoundedRect(QRectF(bx, -6, 12, 92), 3, 3)
+        # знак вопроса на корпусе
+        font = QFont()
+        font.setBold(True)
+        font.setPointSize(30)
+        p.setFont(font)
+        p.setPen(gold)
+        p.drawText(QRectF(-40, 8, 80, 60), Qt.AlignmentFlag.AlignCenter, "?")
+
+        # крышка: поворот вокруг задней кромки при раскрытии
+        open_amt = self._lid_open_amount()
+        p.save()
+        p.translate(-78, -6)
+        p.rotate(-38 * open_amt)
+        p.translate(0, -2 * open_amt)
+        lid = QRectF(-4, -46, 164, 46)
+        lg = QLinearGradient(lid.topLeft(), lid.bottomLeft())
+        lg.setColorAt(0.0, QColor("#9B5DE0"))
+        lg.setColorAt(1.0, QColor("#5A2F96"))
+        p.setPen(QPen(gold_dark, 3))
+        p.setBrush(lg)
+        p.drawRoundedRect(lid, 12, 12)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(gold)
+        for bx in (12, 130):
+            p.drawRoundedRect(QRectF(bx, -46, 12, 46), 3, 3)
+        # замок
+        p.setBrush(gold)
+        p.setPen(QPen(gold_dark, 2))
+        p.drawRoundedRect(QRectF(66, -16, 28, 26), 5, 5)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor("#3B2168"))
+        p.drawEllipse(QPointF(80, -4), 4.0, 4.0)
+        p.restore()
+        if self.phase in ("shake", "burst"):
+            self._draw_outline(p)
+
+
+# --- Окно открытия кейса ---
+
+CASE_WINDOW_STYLE = (
+    "QWidget#GamePanel { background-color: #1a1a2e; } "
+    "QLabel { color: #E8E8F4; } "
+    "QPushButton { background-color: #2b2b52; color: #FFD700; border: 1px solid #FFD700; "
+    "border-radius: 6px; padding: 6px 12px; font-weight: bold; } "
+    "QPushButton:hover { background-color: #3a3a70; } "
+    "QPushButton:disabled { color: #777766; border-color: #555544; }"
+)
+
+
+class CaseOpenWindow(_PanelWindow):
+    """Открытие одного кейса: клик по ящику -> тряска -> награда; так три раза."""
+
+    def __init__(self, games: "GameController") -> None:
+        super().__init__("📦 Открытие кейса", light=False)
+        self.games = games
+        self.pet = games.pet
+        self.setStyleSheet(CASE_WINDOW_STYLE)
+        self.rewards = roll_case_rewards(self.pet)
+        self.revealed = 0
+
+        lay = QVBoxLayout(self)
+        title = QLabel("📦 Кейс Георга")
+        title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        title.setStyleSheet("font-size: 16px; font-weight: bold; color: #FFD700;")
+        lay.addWidget(title)
+
+        self.box = CaseBoxWidget()
+        self.box.remaining = len(self.rewards)
+        self.box.set_glow(self.rewards[0].rarity)
+        self.box.opened.connect(self._on_box_opened)
+        self.box.finished_all.connect(self._on_all_done)
+        lay.addWidget(self.box, alignment=Qt.AlignmentFlag.AlignCenter)
+
+        self.info_lbl = QLabel("")
+        self.info_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.info_lbl.setStyleSheet("font-size: 13px; font-weight: bold; color: #FFE680;")
+        self.info_lbl.setMinimumHeight(40)
+        lay.addWidget(self.info_lbl)
+
+        self.reward_lbl = QLabel("")
+        self.reward_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.reward_lbl.setWordWrap(True)
+        self.reward_lbl.setMinimumHeight(84)
+        lay.addWidget(self.reward_lbl)
+
+        self.log_lbl = QLabel("")
+        self.log_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.log_lbl.setWordWrap(True)
+        self.log_lbl.setStyleSheet("font-size: 11px; color: #9999BB;")
+        self.log_lbl.setMinimumHeight(54)  # до 5 наград в строке-логе
+        lay.addWidget(self.log_lbl)
+
+        row = QHBoxLayout()
+        self.btn_next = QPushButton("")
+        self.btn_next.clicked.connect(self._open_next)
+        self.btn_next.hide()
+        self.btn_close = QPushButton("Закрыть")
+        self.btn_close.clicked.connect(self.close)
+        row.addWidget(self.btn_next)
+        row.addWidget(self.btn_close)
+        lay.addLayout(row)
+
+        self._update_info()
+        self.setMinimumWidth(360)
+
+    # --- Клик по окну тоже открывает ящик ---
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.box.trigger()
+        super().mousePressEvent(event)
+
+    def _update_info(self) -> None:
+        left = len(self.rewards) - self.revealed
+        if left <= 0:
+            self.info_lbl.setText("Все награды получены! 🎉")
+        elif self.box.phase == "shake":
+            self.info_lbl.setText("Открываем...")
+        else:
+            bonus = ""
+            if self.revealed == 0 and len(self.rewards) > CASE_REWARDS_PER_CASE:
+                bonus = f"🎉 Бонус! В кейсе {len(self.rewards)} награды!\n" if len(self.rewards) < 5 else "🎉🎉 ДЖЕКПОТ! В кейсе 5 наград!\n"
+            self.info_lbl.setText(f"{bonus}Нажми на ящик! Осталось наград: {left}")
+
+    def mouseReleaseEvent(self, event) -> None:
+        super().mouseReleaseEvent(event)
+        self._update_info()
+
+    # --- Раскрытие наград ---
+
+    def _on_box_opened(self) -> None:
+        if self.revealed >= len(self.rewards):
+            return
+        reward = self.rewards[self.revealed]
+        text = grant_reward(self.pet, reward)
+        self.revealed += 1
+        self.box.reward_emoji = reward.emoji
+        self.box.remaining = len(self.rewards) - self.revealed
+        if self.revealed < len(self.rewards):
+            self.box.set_glow(self.rewards[self.revealed].rarity)  # свечение следующей награды
+
+        rarity = RARITIES[reward.rarity]
+        self.reward_lbl.setStyleSheet(
+            f"font-size: 17px; font-weight: bold; color: {rarity.color2}; padding: 4px;"
+        )
+        self.reward_lbl.setText(f"{text}\n— {rarity.title} —")
+        self.log_lbl.setText("   ".join(r.summary for r in self.rewards if r.granted))
+        self._update_info()
+        self.games.controller.save_state()
+
+    def _on_all_done(self) -> None:
+        self._update_info()
+        left_cases = self.pet.cases
+        if left_cases > 0:
+            self.btn_next.setText(f"📦 Открыть ещё ({left_cases})")
+            self.btn_next.show()
+        self.btn_close.setText("Забрать и закрыть")
+
+    def _open_next(self) -> None:
+        games = self.games
+        self.close()
+        QTimer.singleShot(0, games.open_case)  # новое окно — после того, как это закрылось
+
+    def closeEvent(self, event) -> None:
+        # Кейс уже списан: нераскрытые награды выдаются при закрытии (никакого «переролла»).
+        pending = [r for r in self.rewards if not r.granted]
+        if pending:
+            for reward in pending:
+                grant_reward(self.pet, reward)
+            if self.pet.on_toast:
+                self.pet.on_toast("📦 Кейс закрыт досрочно — награды выданы:\n" + "\n".join(r.summary for r in pending))
+            self.games.controller.save_state()
+        self.box._timer.stop()
+        super().closeEvent(event)
+
+
+# --- Окно «Кейсы и квесты» ---
+
+QUEST_BAR_STYLE = (
+    "QProgressBar { border: 1px solid #999; border-radius: 4px; background: #FFFDF0; "
+    "color: #1E1E1E; text-align: center; min-height: 16px; } "
+    "QProgressBar::chunk { background-color: #F2A33A; border-radius: 3px; }"
+)
+QUEST_BAR_DONE_STYLE = QUEST_BAR_STYLE.replace("#F2A33A", "#5CB85C")
+
+
+class CasesWindow(_PanelWindow):
+    """Список из 3 ежедневных квестов, счётчик кейсов и кнопка «Открыть кейс»."""
+
+    def __init__(self, games: "GameController") -> None:
+        super().__init__("📦 Кейсы и квесты")
+        self.games = games
+        self.pet = games.pet
+
+        lay = QVBoxLayout(self)
+        self.cases_lbl = QLabel("")
+        self.cases_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.cases_lbl.setStyleSheet("font-size: 14pt; font-weight: bold;")
+        lay.addWidget(self.cases_lbl)
+
+        head = QLabel("Ежедневные квесты")
+        head.setStyleSheet("font-weight: bold; font-size: 11pt;")
+        lay.addWidget(head)
+
+        self._quest_titles: dict[str, QLabel] = {}
+        self._quest_bars: dict[str, QProgressBar] = {}
+        self._quest_sig: tuple = ()
+        self.quest_box = QVBoxLayout()  # строки квестов (набор меняется каждый день)
+        lay.addLayout(self.quest_box)
+
+        self.hint_lbl = QLabel("")
+        self.hint_lbl.setWordWrap(True)
+        self.hint_lbl.setStyleSheet("color: #555555; font-size: 9pt;")
+        lay.addWidget(self.hint_lbl)
+
+        row = QHBoxLayout()
+        self.btn_open = QPushButton("📦 Открыть кейс")
+        self.btn_open.clicked.connect(self._on_open_clicked)
+        btn_close = QPushButton("Закрыть")
+        btn_close.clicked.connect(self.close)
+        row.addWidget(self.btn_open)
+        row.addWidget(btn_close)
+        lay.addLayout(row)
+
+        self.setMinimumWidth(360)
+        self._timer = QTimer(self)
+        self._timer.setInterval(1_000)  # подхватывает смену даты и прогресс, пока окно открыто
+        self._timer.timeout.connect(self.refresh)
+        self._timer.start()
+        self.refresh()
+
+    def _on_open_clicked(self) -> None:
+        self.games.open_case()
+        self.refresh()
+
+    def _rebuild_quests(self, rows: list[tuple[str, str, int, int]]) -> None:
+        """Перерисовывает список квестов (при первом показе и когда после полуночи выпал новый набор)."""
+        while self.quest_box.count():
+            item = self.quest_box.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
+        self._quest_titles.clear()
+        self._quest_bars.clear()
+        for key, title, _done, target in rows:
+            lbl = QLabel(title)
+            lbl.setWordWrap(True)
+            bar = QProgressBar()
+            bar.setRange(0, target)
+            bar.setFormat("%v / %m")
+            bar.setStyleSheet(QUEST_BAR_STYLE)
+            self.quest_box.addWidget(lbl)
+            self.quest_box.addWidget(bar)
+            self._quest_titles[key] = lbl
+            self._quest_bars[key] = bar
+        self._quest_sig = tuple((key, title, target) for key, title, _d, target in rows)
+
+    def refresh(self) -> None:
+        pet = self.pet
+        self.cases_lbl.setText(f"📦 Кейсов: {pet.cases} шт.")
+        rows = pet.quest_rows()
+        if tuple((k, t, n) for k, t, _d, n in rows) != self._quest_sig:
+            self._rebuild_quests(rows)
+            self.adjustSize()
+        for key, title, done, target in rows:
+            bar = self._quest_bars.get(key)
+            lbl = self._quest_titles.get(key)
+            if bar is None or lbl is None:
+                continue
+            bar.setValue(done)
+            finished = done >= target
+            bar.setStyleSheet(QUEST_BAR_DONE_STYLE if finished else QUEST_BAR_STYLE)
+            lbl.setText(("✅ " if finished else "") + title)
+        if pet.quests_claimed:
+            self.hint_lbl.setText(
+                f"🎁 Награда за сегодня получена (+{QUEST_REWARD_CASES} Кейса). Новые квесты — после полуночи."
+            )
+        else:
+            self.hint_lbl.setText(
+                f"Выполни все 3 квеста за день — получишь +{QUEST_REWARD_CASES} Кейса. Квесты обновляются в "
+                "полночь. Кейс также может выпасть в казино (5%)."
+            )
+        self.btn_open.setEnabled(pet.cases > 0 and self.games.case_open_window is None)
+        self.btn_open.setText(f"📦 Открыть кейс ({pet.cases})" if pet.cases > 0 else "📦 Открыть кейс")
+
+    def closeEvent(self, event) -> None:
+        self._timer.stop()
+        super().closeEvent(event)

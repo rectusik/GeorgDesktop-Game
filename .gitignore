@@ -1,0 +1,11 @@
+assets/save.json
+assets/save.tmp
+Screenshots/
+backup/
+update/
+dist/
+build/
+release_tmp/
+*.spec
+*.zip
+__pycache__/
