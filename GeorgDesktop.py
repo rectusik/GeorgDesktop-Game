@@ -10,8 +10,12 @@ import datetime
 import json
 import os
 import random
+import re
 import sys
+import threading
+import uuid
 from pathlib import Path
+from urllib.parse import unquote, urlsplit
 
 from PyQt6.QtCore import QObject, Qt, QTimer, QUrl, pyqtSignal
 from PyQt6.QtWidgets import (  # noqa: E402
@@ -28,21 +32,26 @@ from PyQt6.QtWidgets import (  # noqa: E402
 )
 
 
-try:  # QtMultimedia может отсутствовать в сборке — тогда звук пойдёт через winsound (или тишина)
-    from PyQt6.QtMultimedia import QSoundEffect
-except ImportError:  # pragma: no cover
-    QSoundEffect = None  # type: ignore[assignment,misc]
+UPDATER_FLAG = "--run-updater"  # GeorgDesktop(.exe) --run-updater <папка Георга> <версия> <url>
 
 
 def _resolve_root_dir() -> Path:
-    """Возвращает директорию рядом с .exe при сборке или рядом с GeorgDesktop.py."""
+    """Возвращает директорию рядом с .exe при сборке или рядом с GeorgDesktop.py.
+
+    В режиме апдейтера (--run-updater) процесс — это временная копия exe в %TEMP%, поэтому настоящая папка
+    Георга берётся из аргумента, а не из расположения запущенного файла.
+    """
+    if UPDATER_FLAG in sys.argv:
+        idx = sys.argv.index(UPDATER_FLAG)
+        if len(sys.argv) > idx + 1:
+            return Path(sys.argv[idx + 1]).resolve()
     if getattr(sys, "frozen", False):
         return Path(sys.executable).resolve().parent
     return Path(__file__).resolve().parent
 
 
-# Текущая версия Георга. Поднимай её перед каждым релизом на GitHub (2.1 -> 2.2; патчи: 2.1.1).
-APP_VERSION = "2.1"
+# Текущая версия Георга. Поднимай её перед каждым релизом на GitHub (2.1 -> 2.2; патчи: 2.1.1, 2.1.2).
+APP_VERSION = "2.2"
 LONG_ABSENCE_DAYS = 14  # дольше не заходил — при старте особое приветствие
 
 ROOT_DIR = _resolve_root_dir()
@@ -61,14 +70,29 @@ SCREENSHOTS_DIR = ROOT_DIR / "Screenshots"
 if str(CODE_DIR) not in sys.path:
     sys.path.insert(0, str(CODE_DIR))
 
+
+def run_updater_mode() -> int:
+    """Режим апдейтера: открывает окно UpdateProgressWindow и сразу запускает обновление. Питомца не создаёт."""
+    from updater import run_updater_cli
+
+    return run_updater_cli(sys.argv)
+
+
+# Апдейтер стартует ДО тяжёлых импортов (игры, UI, голос...): ему нужен только PyQt6, а папка Георга
+# в этот момент как раз перезаписывается. Тот же вызов есть и в начале main() — на случай импорта модуля.
+if __name__ == "__main__" and UPDATER_FLAG in sys.argv:
+    sys.exit(run_updater_mode())
+
+import errorlog  # noqa: E402
+import themes  # noqa: E402
 from discord_rpc import DiscordRPC, DiscordStatus  # noqa: E402
 from games import GameController  # noqa: E402
-from multiplayer import MultiplayerManager  # noqa: E402
+from multiplayer import PUBLIC_RELAY_URL, MultiplayerManager  # noqa: E402
 from shop import ShopController  # noqa: E402
 from skins import SkinsController  # noqa: E402
 from skins_data import SKINS, SKINS_BY_ID  # noqa: E402
 from patchnotes import maybe_show_patch_notes  # noqa: E402
-from updater import UpdateManager, apply_pending_on_startup  # noqa: E402
+from updater import UpdateManager  # noqa: E402
 from pet import GeorgPetState  # noqa: E402
 from ui import GeorgUI  # noqa: E402
 from voice import VoiceController  # noqa: E402
@@ -89,6 +113,153 @@ NAME_EASTER_EGGS: dict[str, tuple[str, str]] = {
     "29": ("🎂", "29? Это же дата день рождения Георга!"),
     "мандарин": ("😱", "Ааааа... ой стоп! Я чуть тебя не съел!"),
 }
+
+# --- Защита папки установки («изолированная папка») ---
+
+UNSAFE_DIR_MESSAGE = (
+    "⚠️ Небезопасная папка для запуска Георга!\n\n"
+    "Ты запустил GeorgDesktop прямо из «{root}», где лежат системные файлы или твои личные данные "
+    "(Рабочий стол, Загрузки, корень диска и т.п.).\n\n"
+    "Создай отдельную пустую папку в любом удобном месте (например: C:\\Games\\GeorgDesktop или папку "
+    "GeorgDesktop на Рабочем столе), перенеси туда GeorgDesktop.exe (и папку assets, если она уже есть) "
+    "и запусти оттуда!"
+)
+
+# Идентификаторы известных папок Windows (SHGetKnownFolderPath): Рабочий стол, Документы, Загрузки, Музыка,
+# Изображения, Видео. Они могут быть перенесены на другой диск, поэтому одних имён папок мало.
+_KNOWN_FOLDER_GUIDS = (
+    "B4BFCC3A-DB2C-424C-B029-7FE99A87C641",  # Desktop
+    "FDD39AD0-238F-46AF-ADB4-6C85480369C7",  # Documents
+    "374DE290-123F-4565-9164-39C4925E467B",  # Downloads
+    "4BD8D571-6D19-48D3-BE97-422220080E43",  # Music
+    "33E28130-4E1E-4676-835A-98395C3BC3BB",  # Pictures
+    "18989B1D-99B5-455B-841C-AB7C74E4DDFC",  # Videos
+)
+_PERSONAL_FOLDER_NAMES = ("Desktop", "Downloads", "Documents", "Pictures", "Videos", "Music", "OneDrive")
+
+
+def _norm_path(path: str | Path) -> str:
+    try:
+        resolved = Path(path).resolve()
+    except (OSError, RuntimeError):
+        resolved = Path(path)
+    return os.path.normcase(os.path.normpath(str(resolved)))
+
+
+def _windows_known_folder(guid_text: str) -> str | None:
+    """Путь известной папки Windows (Рабочий стол и т.п.) или None."""
+    if not sys.platform.startswith("win"):
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _GUID(ctypes.Structure):
+            _fields_ = [
+                ("Data1", wintypes.DWORD),
+                ("Data2", wintypes.WORD),
+                ("Data3", wintypes.WORD),
+                ("Data4", ctypes.c_ubyte * 8),
+            ]
+
+        u = uuid.UUID(guid_text)
+        guid = _GUID(u.time_low, u.time_mid, u.time_hi_version, (ctypes.c_ubyte * 8)(*u.bytes[8:]))
+        out = ctypes.c_wchar_p()
+        shell32 = ctypes.windll.shell32  # type: ignore[attr-defined]
+        shell32.SHGetKnownFolderPath.argtypes = [
+            ctypes.POINTER(_GUID), wintypes.DWORD, wintypes.HANDLE, ctypes.POINTER(ctypes.c_wchar_p)
+        ]
+        if shell32.SHGetKnownFolderPath(ctypes.byref(guid), 0, None, ctypes.byref(out)) != 0:
+            return None
+        value = out.value
+        ctypes.windll.ole32.CoTaskMemFree(out)  # type: ignore[attr-defined]
+        return value
+    except Exception:
+        return None
+
+
+def is_unsafe_install_dir(root: Path) -> bool:
+    """True — Георга нельзя запускать прямо из этой папки (он создаёт рядом с собой assets/, backup/ и т.д.).
+
+    Запрещено, когда GeorgDesktop лежит «голым файлом» прямо в:
+      • корне диска (C:\\, D:\\);
+      • Windows, Program Files, Program Files (x86), ProgramData (и любых их подпапках вроде System32);
+      • C:\\Users, папке профиля (C:\\Users\\Имя) и личных папках: Рабочий стол, Загрузки, Документы,
+        Изображения, Видео, Музыка, OneDrive; а также в AppData, AppData\\Local, \\Roaming, \\LocalLow.
+    Вложенная своя папка (C:\\Users\\Имя\\Desktop\\GeorgDesktop, C:\\Games\\GeorgDesktop, D:\\GeorgDesktop) — можно.
+    """
+    here = _norm_path(root)
+    here_path = Path(here)
+    if here_path.parent == here_path:  # корень диска
+        return True
+
+    exact: set[str] = set()
+    trees: set[str] = set()
+    env = os.environ
+
+    home = Path.home()
+    exact.add(_norm_path(home))
+    exact.add(_norm_path(home.parent))  # C:\Users
+    users_dir = _norm_path(home.parent)
+    if sys.platform.startswith("win"):
+        sysdrive = env.get("SystemDrive", "C:")
+        users_dir_env = _norm_path(Path(sysdrive + "\\Users"))
+        exact.add(users_dir_env)
+        if here_path.parent == Path(users_dir_env):  # профиль любого пользователя (в т.ч. Public)
+            return True
+    if here_path.parent == Path(users_dir):
+        return True
+
+    personal_roots = [home]
+    for var in ("OneDrive", "OneDriveConsumer", "OneDriveCommercial", "PUBLIC"):
+        value = env.get(var)
+        if value:
+            exact.add(_norm_path(value))
+            personal_roots.append(Path(value))
+    for base in personal_roots:
+        for name in _PERSONAL_FOLDER_NAMES:
+            exact.add(_norm_path(base / name))
+    for guid in _KNOWN_FOLDER_GUIDS:
+        folder = _windows_known_folder(guid)
+        if folder:
+            exact.add(_norm_path(folder))
+
+    appdata = home / "AppData"
+    for sub in ("", "Local", "Roaming", "LocalLow"):
+        exact.add(_norm_path(appdata / sub if sub else appdata))
+    for var in ("APPDATA", "LOCALAPPDATA"):
+        if env.get(var):
+            exact.add(_norm_path(env[var]))
+    for sub in ("Local/Microsoft", "Roaming/Microsoft", "Local/Packages"):  # системные подпапки AppData
+        trees.add(_norm_path(appdata / sub))
+
+    if sys.platform.startswith("win"):
+        for var, default in (
+            ("SystemRoot", "C:\\Windows"),
+            ("windir", "C:\\Windows"),
+            ("ProgramFiles", "C:\\Program Files"),
+            ("ProgramFiles(x86)", "C:\\Program Files (x86)"),
+            ("ProgramW6432", "C:\\Program Files"),
+            ("ProgramData", "C:\\ProgramData"),
+        ):
+            trees.add(_norm_path(env.get(var) or default))
+
+    if here in exact:
+        return True
+    return any(here == t or here.startswith(t + os.sep) for t in trees)
+
+
+def show_unsafe_dir_message(root: Path) -> None:
+    """Модальное окно поверх всех окон. Ничего не создаёт на диске."""
+    box = QMessageBox(
+        QMessageBox.Icon.Critical,
+        f"GeorgDesktop {APP_VERSION}: небезопасная папка",
+        UNSAFE_DIR_MESSAGE.format(root=root),
+    )
+    box.setStandardButtons(QMessageBox.StandardButton.Ok)
+    box.setWindowFlags(box.windowFlags() | Qt.WindowType.WindowStaysOnTopHint)
+    box.exec()
+
 
 MOOD_INTERVAL_MS = 90_000  # пауза между вопросами «как настроение?» и т.п.
 MOOD_RETRY_MS = 10_000  # если сейчас занят/спит — повторить через это время
@@ -112,10 +283,15 @@ class GeorgAppController(QObject):
     """Главный контроллер, объединяющий состояние питомца, UI, мини-игры, сеть и голос."""
 
     voice_command_signal = pyqtSignal(str)
+    shutdown_finished = pyqtSignal()
 
     def __init__(self, app: QApplication) -> None:
         super().__init__()
         self.app = app
+        self._quitting = False
+        self._shutdown_visual_done = False
+        self._shutdown_tasks_done = False
+        self.shutdown_finished.connect(self._on_shutdown_finished)
         self.save_data: dict[str, object] = {}
         self._overfed_pending = False
         self._feed_count = 0  # кормёжек с прошлой отрыжки
@@ -125,6 +301,8 @@ class GeorgAppController(QObject):
         self._quiet_wavs: dict[Path, Path] = {}
         self._ensure_directories()
         self._load_save()
+        self.theme_key: str = themes.normalize_key(str(self.save_data.get("Theme") or themes.DEFAULT_THEME))
+        themes.set_theme(self.theme_key, self.app)  # шрифт, цвета окон, меню и диалоги — до создания окон
 
         self.pet = GeorgPetState(
             root_dir=ROOT_DIR,
@@ -136,6 +314,9 @@ class GeorgAppController(QObject):
             save_callback=self.save_state,
         )
         self.ui = GeorgUI(app=self.app, controller=self, pet=self.pet)
+        self._fact_clear_timer = QTimer(self)
+        self._fact_clear_timer.setSingleShot(True)
+        self._fact_clear_timer.timeout.connect(self.pet.clear_speech_bubble)
         self.games = GameController(controller=self, pet=self.pet, ui=self.ui)
         self.shop = ShopController(controller=self, pet=self.pet, ui=self.ui)
         self.skins = SkinsController(controller=self, pet=self.pet, ui=self.ui)
@@ -148,6 +329,8 @@ class GeorgAppController(QObject):
             ui=self.ui,
             on_command=self._on_voice_command_threadsafe,
         )
+        self.voice.chat_text_recognized.connect(self.ui._on_chat_voice_text)
+        self.voice.failed.connect(self.ui._on_chat_voice_failed)
         self.voice_command_signal.connect(self._handle_voice_command)
 
         # Голос -> HUD (сигналы безопасно пересекают границу потоков)
@@ -157,11 +340,29 @@ class GeorgAppController(QObject):
         self.voice.active_changed.connect(self.ui.set_voice_hud_active)
         self.voice.failed.connect(self._on_voice_failed)
 
-        self.discord = DiscordRPC(self._discord_status)
-        self.discord.join_requested.connect(self._on_discord_join_requested)
+        self.discord: DiscordRPC | None = None
 
         self._setup_timers()
         self._run_startup_sequence()
+
+    def _start_discord_rpc(self) -> None:
+        if self._quitting or self.discord is not None:
+            return
+        self.discord = DiscordRPC(self._discord_status)
+        self.discord.join_requested.connect(self._on_discord_join_requested)
+        self.discord.start()
+
+    def _start_voice_if_enabled(self) -> None:
+        if not self._quitting and self.pet.voice_enabled:
+            self.voice.start()
+
+    def _stop_discord(self) -> None:
+        if self.discord is not None:
+            self.discord.stop()
+
+    def _schedule_startup_update_check(self) -> None:
+        if not self._quitting:
+            self.updater.schedule_startup_check()
 
     def _ensure_directories(self) -> None:
         ASSETS_DIR.mkdir(parents=True, exist_ok=True)
@@ -186,6 +387,7 @@ class GeorgAppController(QObject):
         self.save_data.update(
             {
                 "Name": self.pet.user_name,
+                "UserBio": self.pet.user_bio,
                 "Level": self.pet.user_lvl,
                 "XP": self.pet.user_xp,
                 "GoldenTangerines": self.pet.golden_tangerines,
@@ -195,8 +397,9 @@ class GeorgAppController(QObject):
                 "Size": self.pet.size_before_game or self.pet.current_size,
                 "LastLogin": self.pet.last_login_date,
                 "Streak": self.pet.login_streak,
+                "StreakFreezes": self.pet.streak_freezes,
+                "ShopView": self.pet.shop_view,
                 "Scale": self.pet.active_scale,
-                "RainbowOn": self.pet.rainbow_active,
                 "AutoSaveMin": self.pet.auto_save_minutes,
                 "BoosterMult": self.pet.xp_multiplier if self.pet.booster_timer.isActive() else 1,
                 "BoosterLeftSec": (
@@ -230,6 +433,15 @@ class GeorgAppController(QObject):
                 "QuestsList": [dict(q) for q in self.pet.quests],
                 "QuestsClaimed": self.pet.quests_claimed,
                 "SoundEnabled": self.pet.sound_enabled,
+                "AlwaysOnTop": self.pet.always_on_top,
+                "CloseDuration": self.pet.close_duration_sec,
+                "Theme": self.theme_key,
+                "BoosterPool": self.pet.booster_pool_save(),
+                "AutoConvert": self.pet.auto_convert,
+                "GoldCases": self.pet.gold_cases,
+                "CasePity": self.pet.case_pity,
+                "GoldPity": self.pet.gold_pity,
+                "PendingCase": [dict(r) for r in self.pet.pending_case],
             }
         )
         tmp_path = SAVE_PATH.with_suffix(".tmp")
@@ -308,11 +520,12 @@ class GeorgAppController(QObject):
     def _run_startup_sequence(self) -> None:
         new_skins = self.pet.apply_date_skin()
         self.pet.init_casino_spins()
+        self.ui.show_pet()
         days_away = self._days_since_last_login()  # до _check_streak..., он перезаписывает дату входа
         self._check_streak_and_boosters()
         self._check_user_name()
 
-        self.ui.show_pet()
+        QTimer.singleShot(1_500, self.pet.load_remaining_sprites)
         if days_away > LONG_ABSENCE_DAYS:
             # Давно не виделись: вместо обычного приветствия — одна особая фраза.
             name = self.pet.user_name
@@ -333,10 +546,10 @@ class GeorgAppController(QObject):
                 ),
             )
 
-        if self.pet.voice_enabled:
-            self.voice.start()
-        self.discord.start()
-        self.updater.schedule_startup_check()  # раз за запуск, молча если обновлений нет
+        QTimer.singleShot(900, self._start_voice_if_enabled)
+        QTimer.singleShot(1_200, self._start_discord_rpc)
+        QTimer.singleShot(3_000, self.games.recover_pending_case)  # кейс, который не успели открыть (выход / вылет)
+        QTimer.singleShot(2_000, self._schedule_startup_update_check)
         QTimer.singleShot(
             4_000, lambda: maybe_show_patch_notes(self, APP_VERSION, ROOT_DIR / "assets")
         )  # патчноут — один раз после обновления
@@ -356,7 +569,7 @@ class GeorgAppController(QObject):
             if self.pet.sleeping:
                 return "Спит 💤"
         except Exception:
-            pass
+            errorlog.silent()
         return "Ничего не делает"
 
     def _discord_status(self) -> DiscordStatus:
@@ -364,18 +577,26 @@ class GeorgAppController(QObject):
         details = f"Уровень {self.pet.user_lvl} · Серия: {self.pet.login_streak} дн."
         state = self.current_activity()
         party_info = self.mp.get_discord_party_info() if hasattr(self, "mp") else None
+        skin_id = self.pet.skin_name
+        skin_def = SKINS_BY_ID.get(skin_id)
+        # Маленькая иконка — текущий скин (картинка берётся прямо из репозитория игры на GitHub).
+        small_image = f"https://raw.githubusercontent.com/rectusik/GeorgDesktop-Game/main/assets/texture/skins/{skin_id}/georg_idle1.png"
+        small_text = f"Скин: {skin_def.title if skin_def else skin_id}"
         if not party_info:
-            return DiscordStatus(details=details, state=state)
+            return DiscordStatus(details=details, state=state, small_image=small_image, small_text=small_text)
 
         party_id, join_secret = party_info
         current_players = len(self.mp.peers) + 1
-        clamped_players = min(max(1, current_players), 5)
+        max_players = self.mp.max_players
+        clamped_players = min(max(1, current_players), max_players)
         return DiscordStatus(
             details=details,
             state=state,
             party_id=party_id,
-            party_size=(clamped_players, 5),
-            join_secret=join_secret if current_players < 5 else None,
+            party_size=(clamped_players, max_players),
+            join_secret=join_secret if current_players < max_players else None,
+            small_image=small_image,
+            small_text=small_text,
         )
 
     def _is_busy_for_discord_join(self) -> str | None:
@@ -389,6 +610,23 @@ class GeorgAppController(QObject):
 
     def _on_discord_join_requested(self, secret: str) -> None:
         raw = secret.strip()
+        if raw.lower().startswith("join:"):
+            raw = raw[5:].strip()
+        if raw.upper().startswith("GEORG-") or re.fullmatch(r"\d{4}", raw):
+            if not PUBLIC_RELAY_URL.strip():
+                self.ui.show_bubble(
+                    "⚠️ Облачные комнаты не настроены в этой сборке.", duration_ms=5_000
+                )
+                return
+            busy_reason = self._is_busy_for_discord_join()
+            if busy_reason is not None:
+                self.ui.show_bubble(
+                    f"⚠️ Нельзя принять приглашение: {busy_reason}", duration_ms=5_000
+                )
+                return
+            if self.mp.join_public_room(raw) is None:
+                self.ui.show_bubble("⚠️ Неверный код онлайн-комнаты.", duration_ms=5_000)
+            return
         if ":" not in raw:
             self.ui.show_bubble(
                 "⚠️ Некорректное приглашение Discord. Проверьте Radmin VPN.",
@@ -429,28 +667,48 @@ class GeorgAppController(QObject):
                 duration_ms=6_000,
             )
 
+    @staticmethod
+    def next_streak(last: str, today: str, streak: int, freezes: int) -> tuple[int, int, str]:
+        """Серия на новый день. Возвращает (серия, заморозок осталось, исход: 'same'|'up'|'frozen'|'reset').
+
+        Был вчера -> серия +1. Пропущен РОВНО один день: с заморозкой серия остаётся прежней (заморозка
+        тратится), без неё — сброс в 0. Пропущено два дня и больше — сброс, заморозка не помогает.
+        1 янв был, 2 пропуск, 3 янв: без заморозки серия 0, с заморозкой — то же число, а не сброс.
+        """
+        if not last or last == "0":
+            return 0, freezes, "reset"
+        if last == today:
+            return streak, freezes, "same"
+        try:
+            gap = (datetime.datetime.strptime(today, "%Y%m%d").date() - datetime.datetime.strptime(last, "%Y%m%d").date()).days
+        except ValueError:
+            return 0, freezes, "reset"
+        if gap <= 0:  # часы переведены назад: ничего не ломаем
+            return streak, freezes, "same"
+        if gap == 1:
+            return streak + 1, freezes, "up"
+        if gap == 2 and freezes > 0:
+            return streak, freezes - 1, "frozen"
+        return 0, freezes, "reset"
+
     def _check_streak_and_boosters(self) -> None:
         today = datetime.date.today().strftime("%Y%m%d")
         last = self.pet.last_login_date
-        streak = self.pet.login_streak
-        is_new_day = False
-
-        if last and last != "0" and last != today:
-            is_new_day = True
-            try:
-                prev_dt = datetime.datetime.strptime(last, "%Y%m%d").date() + datetime.timedelta(days=1)
-                if prev_dt.strftime("%Y%m%d") == today:
-                    streak += 1
-                else:
-                    streak = 0
-            except ValueError:
-                streak = 0
-        elif not last or last == "0":
-            streak = 0
+        streak, freezes, outcome = self.next_streak(last, today, self.pet.login_streak, self.pet.streak_freezes)
+        is_new_day = outcome in ("up", "frozen", "reset") and bool(last) and last != "0"
 
         self.pet.last_login_date = today
         self.pet.login_streak = streak
+        self.pet.streak_freezes = freezes
         self.save_state()
+
+        if outcome == "frozen":
+            self.ui.show_bubble(
+                f"🧊 Заморозка спасла серию! Ты пропустил день, но серия осталась: {streak} дн.\n"
+                f"Заморозок осталось: {freezes}",
+                duration_ms=6_000,
+            )
+            return  # за «спасённый» день бустер серии не даём
 
         if is_new_day and streak >= 3:
             if streak in STREAK_MILESTONES:
@@ -547,6 +805,9 @@ class GeorgAppController(QObject):
         self.pet.muted = False
         self.save_state()
         self.ui.show_bubble(f"🔊 Я размучен: {reason}!", duration_ms=2_600)
+        if getattr(self, "_menu_launching", False):
+            action()
+            return True
         QTimer.singleShot(2_800, action)
         return True
 
@@ -571,7 +832,7 @@ class GeorgAppController(QObject):
             self.pet.quest_event("fact")  # квесты «попросить факт» / «настроение или факт»
         self.pet.set_speaking(True)
         self.pet.mp_speech_bubble = fact
-        QTimer.singleShot(6_000, self.pet.clear_speech_bubble)
+        self._fact_clear_timer.start(6_000)
         self.ui.show_bubble(fact, duration_ms=5_000, on_close=self._finish_speaking)
 
     def _finish_speaking(self) -> None:
@@ -588,7 +849,13 @@ class GeorgAppController(QObject):
             return "busy"
         if self.pet.sleeping:
             return "sleeping"
-        if self.pet.is_speaking or self.pet.eating_now:
+        if self.pet.is_speaking and not self.pet.eating_now:
+            if not self.ui.interrupt_text_bubble():
+                return "busy"
+            self._fact_clear_timer.stop()
+            self.pet.clear_speech_bubble()
+            self.pet.set_speaking(False)
+        if self.pet.eating_now:
             return "busy"
         if self.pet.is_digesting:
             if from_name is None:
@@ -628,6 +895,20 @@ class GeorgAppController(QObject):
             QTimer.singleShot(3_000, self._after_mandarin_anim)
         return "ok"
 
+    def feed_golden_mandarin(self) -> None:
+        """Consume one golden mandarin only if the regular feeding action succeeds."""
+        self.pet.note_user_activity()
+        if self.pet.golden_tangerines <= 0:
+            self.ui.show_bubble("У тебя нет золотых мандаринов.", duration_ms=2_500)
+            return
+        if self.speak_gate("ты дал золотой мандарин", self.feed_golden_mandarin):
+            return
+        if self.give_mandarin() != "ok":
+            return
+        self.pet.golden_tangerines -= 1
+        self.save_state()
+        self.ui.refresh_stats_window()
+
     # --- Звук ---
 
     def toggle_sound(self) -> None:
@@ -640,12 +921,17 @@ class GeorgAppController(QObject):
             "🔊 Звук включён." if self.pet.sound_enabled else "🔇 Звук выключен.", duration_ms=2_500
         )
 
+    def set_always_on_top(self, enabled: bool) -> None:
+        self.pet.always_on_top = bool(enabled)
+        self.ui.set_always_on_top(self.pet.always_on_top)
+        self.save_state()
+
     def _stop_sounds(self) -> None:
         for effect in self._sound_effects.values():
             try:
                 effect.stop()  # type: ignore[attr-defined]
             except Exception:
-                pass
+                errorlog.silent()
 
     def _play_burp(self) -> None:
         """Только звук (без бабла). Нет файла / нет звука / ошибка — тихо ничего не делаем."""
@@ -654,11 +940,13 @@ class GeorgAppController(QObject):
         try:
             self._play_sound_file(BURP_PATH, BURP_VOLUME)
         except Exception:
-            pass
+            errorlog.silent()
 
     def _play_sound_file(self, path: Path, volume: float = 1.0) -> None:
         """QSoundEffect (не блокирует UI); если недоступен или файл не открылся — winsound ASYNC."""
-        if QSoundEffect is None:
+        try:
+            from PyQt6.QtMultimedia import QSoundEffect
+        except ImportError:
             self._winsound_fallback(path, volume)
             return
         effect = self._sound_effects.get(path)
@@ -725,7 +1013,7 @@ class GeorgAppController(QObject):
             target = self._quiet_copy(path, volume) if volume < 1.0 else path
             winsound.PlaySound(str(target), winsound.SND_FILENAME | winsound.SND_ASYNC)
         except (ImportError, RuntimeError, OSError):
-            pass
+            errorlog.silent()
 
     def _after_mandarin_anim(self) -> None:
         if self._burp_pending:  # Георг доел — отрыжка (только звук)
@@ -752,22 +1040,34 @@ class GeorgAppController(QObject):
         if thanks:
             self.ui.show_bubble(thanks, duration_ms=5_000)
 
+    def set_theme(self, key: str) -> None:
+        """Меняет тему и перекрашивает открытые окна, включая Лаймовую и Радужную."""
+        key = themes.normalize_key(key)
+        if key == self.theme_key:
+            return
+        self.theme_key = key
+        themes.set_theme(key, self.app)
+        self.save_state()
+        self.ui.refresh_stats_window()
+        self.ui.show_bubble(f"🎨 Тема: {themes.title_of(key)}", duration_ms=2_500)
+
     def configure_autosave(self) -> None:
-        """Окошко «Настроить автосохранение»: каждые 1 / 2 / 5 / 10 / своё (1–29) мин или не сохранять."""
+        """Окошко «Настроить автосохранение»: каждые 2 / 5 / 10 / своё (1–29) мин или не сохранять."""
         dlg = QDialog(self.ui)
         dlg.setWindowTitle("💾 Автосохранение")
         dlg.setWindowFlags(
             Qt.WindowType.Dialog | Qt.WindowType.WindowStaysOnTopHint
             | Qt.WindowType.WindowTitleHint | Qt.WindowType.WindowCloseButtonHint
         )
-        dlg.setStyleSheet(
+        themes.sset(
+            dlg,
             "QDialog { background: #FFFFD8; } QLabel, QRadioButton { color: #1E1E1E; } "
-            "QSpinBox { background: #FFFFFF; color: #1E1E1E; border: 1px solid #999; padding: 2px 4px; }"
+            "QSpinBox { background: #FFFFFF; color: #1E1E1E; border: 1px solid #999; padding: 2px 4px; }",
         )
         lay = QVBoxLayout(dlg)
         lay.addWidget(QLabel("Сохранять прогресс:"))
         current = self.pet.auto_save_minutes
-        presets = [(1, "каждую 1 мин"), (2, "каждые 2 мин (по умолчанию)"), (5, "каждые 5 мин"), (10, "каждые 10 мин")]
+        presets = [(2, "каждые 2 мин (по умолчанию)"), (5, "каждые 5 мин"), (10, "каждые 10 мин")]
         radios: list[tuple[int, QRadioButton]] = []
         for minutes, label in presets:
             rb = QRadioButton(label)
@@ -779,8 +1079,8 @@ class GeorgAppController(QObject):
         spin = QSpinBox()
         spin.setRange(1, 29)
         spin.setSuffix(" мин")
-        spin.setValue(current if current not in (0, 1, 2, 5, 10) else 3)
-        rb_custom.setChecked(current not in (0, 1, 2, 5, 10))
+        spin.setValue(current if current not in (0, 2, 5, 10) else 3)
+        rb_custom.setChecked(current not in (0, 2, 5, 10))
         custom_row.addWidget(rb_custom)
         custom_row.addWidget(spin)
         custom_row.addStretch(1)
@@ -849,6 +1149,7 @@ class GeorgAppController(QObject):
         mapping = {
             "фрукты": self.games.start_fruit_game,
             "слова": self.games.start_word_game,
+            "лови": self.games.start_catch_mandarins,
             "курсор": self.games.start_catch_cursor,
             "охота": self.games.start_hunt_game,
             "цуефа": self.games.start_rps_game,
@@ -888,40 +1189,153 @@ class GeorgAppController(QObject):
         self.ui.show_bubble("Пошёл гулять! 🚶", duration_ms=2_000)
 
     def quit_app(self) -> None:
-        self.mp.close_lobby(silent=True)
-        self.voice.stop()
-        self.discord.stop()
-        self.games.shutdown()
-        self.shop.shutdown()
-        self.skins.shutdown()
-        self.save_state()
-        updating = self.updater.install_pending()  # бэкап save.json + установщик, он дождётся выхода
-        self.pet.is_leaving = True  # «пока-пока»: больше никакого моргания
+        if self._quitting:
+            return
+        self._quitting = True
+        self.pet.is_leaving = True
+        self.ui.prepare_for_shutdown()
         self.pet.blink_loop_timer.stop()
         self.pet.blink_step_timer.stop()
+        self.pet.clear_speech_bubble()
         self.ui.set_frame(self.pet.bye_frame)
-        bye = f"Пока, {self.pet.user_name}! Твой уровень ({self.pet.user_lvl}) сохранён!"
-        if updating:
-            bye = f"Пока, {self.pet.user_name}! Ставлю обновление и сразу вернусь 🔄"
-        self.ui.show_bubble(
-            bye,
-            duration_ms=2_800,  # прощание на 0.2 с короче
-            on_close=self.app.quit,
+
+        self._shutdown_visual_done = False
+        self._shutdown_tasks_done = False
+        name = self.pet.user_name.strip() or "друг"
+        farewell = random.choice(
+            (
+                f"До свидания, {name}! Береги себя, увидимся! 👋",
+                f"Пока, {name}! Было здорово провести время вместе! 👋",
+                f"Пока-пока, {name}! До скорой встречи! 👋",
+            )
         )
+        self.ui.show_bubble(
+            farewell,
+            duration_ms=2_800,
+            on_close=self._finish_visual_shutdown,
+            allow_leaving=True,
+        )
+        try:
+            self.save_state()
+        except Exception as exc:
+            errorlog.note("shutdown: save", exc)
+        self._fact_clear_timer.stop()
+        for timer in self.findChildren(QTimer):
+            timer.stop()
+        for timer in self.pet.findChildren(QTimer):
+            timer.stop()
+        QTimer.singleShot(0, self._run_shutdown_tasks)
+
+    def _finish_visual_shutdown(self) -> None:
+        self.ui.hide()
+        self._shutdown_visual_done = True
+        self._maybe_finish_shutdown()
+
+    def _run_shutdown_tasks(self) -> None:
+        steps = (
+            ("multiplayer", lambda: self.mp.close_lobby(silent=True)),
+            ("voice", self.voice.stop),
+            ("discord", self._stop_discord),
+            ("games", self.games.shutdown),
+            ("shop", self.shop.shutdown),
+            ("skins", self.skins.shutdown),
+        )
+        for name, step in steps:
+            try:
+                step()
+            except Exception as exc:
+                errorlog.note(f"shutdown: {name}", exc)
+
+        workers = (
+            self.mp._recv_thread,
+            self.voice._thread,
+            self.discord._thread if self.discord is not None else None,
+        )
+
+        def wait_for_workers() -> None:
+            for worker in workers:
+                if worker is not None and worker is not threading.current_thread():
+                    worker.join(timeout=4.0)
+            errorlog.finish()
+            self.shutdown_finished.emit()
+
+        threading.Thread(target=wait_for_workers, name="GeorgShutdown", daemon=True).start()
+
+    def _on_shutdown_finished(self) -> None:
+        self._shutdown_tasks_done = True
+        self._maybe_finish_shutdown()
+
+    def _maybe_finish_shutdown(self) -> None:
+        if self._shutdown_visual_done and self._shutdown_tasks_done:
+            self.app.quit()
+
+    def quit_for_update(self) -> None:
+        """Апдейтер уже запущен отдельным процессом: без прощаний сохраняемся и немедленно закрываем Георга."""
+        shutdown_steps = (
+            lambda: self.mp.close_lobby(silent=True),
+            self.voice.stop,
+            self._stop_discord,
+            self.games.shutdown,
+            self.shop.shutdown,
+            self.skins.shutdown,
+            self.save_state,
+            errorlog.finish,
+        )
+        for step in shutdown_steps:
+            try:
+                step()
+            except Exception:
+                errorlog.silent()
+        for widget in self.app.topLevelWidgets():  # Георг исчезает сразу
+            widget.hide()
+        self.app.quit()
+        failsafe = threading.Timer(1.5, lambda: os._exit(0))  # если цикл событий завис — всё равно уходим
+        failsafe.daemon = True
+        failsafe.start()
+
+
+def _join_code_from_args(args: list[str]) -> str | None:
+    for index, argument in enumerate(args):
+        if argument == "--join" and index + 1 < len(args):
+            return args[index + 1].strip()
+        if argument.startswith("--join="):
+            return argument.partition("=")[2].strip()
+        parsed = urlsplit(argument)
+        if parsed.scheme.lower() == "georgdesktop" and parsed.netloc.lower() == "join":
+            return unquote(parsed.path.lstrip("/")).strip()
+    return None
 
 
 def main() -> int:
+    if UPDATER_FLAG in sys.argv:  # режим апдейтера: сразу окно обновления, питомца и папки не трогаем
+        return run_updater_mode()
     # Дробные масштабы Windows (125%/150%) — без округления, чтобы спрайты были чёткими.
     QApplication.setHighDpiScaleFactorRoundingPolicy(
         Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
     )
-    # Скачанное обновление в очереди? Ставим до создания окон (установщик дождётся выхода и перезапустит Георга).
-    if apply_pending_on_startup(ROOT_DIR, SAVE_PATH, APP_VERSION):
-        return 0
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
-    controller = GeorgAppController(app)  # noqa: F841 (держим ссылку, пока работает app)
-    return app.exec()
+    icon_path = ASSETS_DIR / "texture" / "georg.ico"  # иконка окон и диалогов (в exe её вшивает build_release.bat)
+    if icon_path.is_file():
+        from PyQt6.QtGui import QIcon
+
+        app.setWindowIcon(QIcon(str(icon_path)))
+    # Защита папки: до errorlog.init (он создаёт Errors/) и до _ensure_directories (assets/, backup/, Screenshots/).
+    if is_unsafe_install_dir(ROOT_DIR):
+        show_unsafe_dir_message(ROOT_DIR)
+        return 0
+    errorlog.init(ROOT_DIR, APP_VERSION)  # журнал ошибок сессии: Errors/log(дата).txt, только если что-то пошло не так
+    try:
+        controller = GeorgAppController(app)  # noqa: F841 (держим ссылку, пока работает app)
+        join_code = _join_code_from_args(sys.argv[1:])
+        if join_code:
+            QTimer.singleShot(0, lambda code=join_code: controller.mp.join_public_room(code))
+        code = app.exec()
+    except Exception as exc:  # жёсткий краш: пишем журнал сразу, потом пробрасываем дальше
+        errorlog.mark_crash(exc, "main")
+        raise
+    errorlog.finish()
+    return code
 
 
 if __name__ == "__main__":

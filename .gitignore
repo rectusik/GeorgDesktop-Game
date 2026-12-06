@@ -9,3 +9,5 @@ release_tmp/
 *.spec
 *.zip
 __pycache__/
+Errors/
+GeorgDesktop.ico
