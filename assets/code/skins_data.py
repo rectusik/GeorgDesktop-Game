@@ -54,8 +54,11 @@ class SkinDef:
 
 DEFAULT_SKIN_ID = "skin_classic"
 
-# Порядок = порядок в галерее.
-SKINS: tuple[SkinDef, ...] = (
+# Порядок редкостей от худшей к лучшей: common -> rare -> epic -> mythic -> legendary -> ultra.
+RARITY_ORDER: tuple[str, ...] = tuple(RARITIES)
+
+# Список ниже можно дописывать в любом порядке: SKINS сортируется по редкости (внутри одной редкости порядок сохраняется).
+_SKINS_RAW: tuple[SkinDef, ...] = (
     SkinDef("skin_classic", "Классический", "🎨", "common", unlock="default"),
     SkinDef("skin_christmas", "Новогодний", "🎄", "epic", unlock="event", event="christmas"),
     SkinDef("skin_easter", "Пасха", "🐣", "epic", unlock="event", event="easter"),
@@ -63,7 +66,12 @@ SKINS: tuple[SkinDef, ...] = (
     SkinDef("skin_tangerine", "Мандариновый Георг", "🍊", "mythic", unlock="shop"),  # не ивентовый
     SkinDef("skin_anonymous", "Анонимус", "🎭", "epic", unlock="shop"),
     SkinDef("skin_nb", "Без чёлки", "🕶️", "rare", unlock="shop"),
+    SkinDef("skin_gold", "Золотой Георг", "👑", "legendary", unlock="shop"),
+    SkinDef("skin_cyborg", "Георг-киборг", "🤖", "legendary", unlock="shop"),
 )
+
+# Порядок = порядок в галерее и в магазине: от худших скинов к лучшим (sorted стабилен).
+SKINS: tuple[SkinDef, ...] = tuple(sorted(_SKINS_RAW, key=lambda s: RARITY_ORDER.index(s.rarity)))
 
 SKINS_BY_ID: dict[str, SkinDef] = {s.skin_id: s for s in SKINS}
 

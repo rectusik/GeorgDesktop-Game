@@ -95,6 +95,9 @@ class PvpDuel(QObject):
 
     def begin(self) -> None:
         self.pet.set_speaking(True)
+        self.pet.pvp_move = True  # Георг медленно ходит по экрану: по нему надо целиться, а не просто кликать
+        self.pet.target_paused = False
+        self.pet.schedule_target(0)
         self.pet.mp_status = "играет в ПВП ⚔"
         self.games.note_game_played("pvp")  # квест «сыграть в мини-игру»
         self.games.ui.show_bubble(
@@ -351,6 +354,7 @@ class PvpDuel(QObject):
         self.finished = True
         self.timer.stop()
         self.pet.mp_status = ""
+        self.pet.pvp_move = False
         self.pet.set_speaking(False)
         self.hud.hide()
         if self.games.pvp is self:

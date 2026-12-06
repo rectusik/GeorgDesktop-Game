@@ -13,6 +13,8 @@
 
 from __future__ import annotations
 
+import errorlog
+
 import array
 import collections
 import difflib
@@ -37,6 +39,7 @@ COMMAND_ALIASES: dict[str, tuple[str, ...]] = {
     "слова": ("слова", "слово", "слов", "словесная игра"),
     "курсор": ("курсор", "курсоры", "поймай курсор", "погоня"),
     "охота": ("охота", "охоту", "охотиться", "поохотимся"),
+    "лови": ("лови", "ловить мандарины"),
     "мандарин": ("мандарин", "мандарины", "мандаринку", "мандаринчик"),
     "казино": ("казино", "казик", "рулетка", "рулетку", "крути", "крутить"),
     "спать": ("спать", "спи", "засыпай", "ложись", "ложись спать", "иди спать"),
@@ -182,6 +185,7 @@ class VoiceController(QObject):
 
     level_changed = pyqtSignal(float)
     text_recognized = pyqtSignal(str, bool)
+    chat_text_recognized = pyqtSignal(str)
     state_changed = pyqtSignal(str)
     active_changed = pyqtSignal(bool)
     failed = pyqtSignal(str)
@@ -204,6 +208,8 @@ class VoiceController(QObject):
         self._proc: subprocess.Popen | None = None
         self._stop_event = threading.Event()
         self._busy = threading.Event()  # идёт распознавание фразы
+        self._chat_capture_requested = False
+        self._chat_capture_started_listener = False
 
     # --- Управление ---
 
@@ -223,6 +229,22 @@ class VoiceController(QObject):
         self._stop_event.set()
         self._kill_proc()
         self.active_changed.emit(False)
+
+    def begin_chat_capture(self) -> bool:
+        if self._chat_capture_requested:
+            return False
+        self._chat_capture_requested = True
+        self._chat_capture_started_listener = not self._running
+        if not self._running:
+            self.start()
+        return True
+
+    def cancel_chat_capture(self) -> None:
+        started_listener = self._chat_capture_started_listener
+        self._chat_capture_requested = False
+        self._chat_capture_started_listener = False
+        if started_listener and not self.pet.voice_enabled:
+            self.stop()
 
     def _kill_proc(self) -> None:
         proc = self._proc
@@ -256,6 +278,7 @@ class VoiceController(QObject):
             recognizer = sr.Recognizer()
             mic = sr.Microphone()
         except Exception:
+            errorlog.silent()
             return False
 
         mic_failures = 0
@@ -265,6 +288,7 @@ class VoiceController(QObject):
                 self._stream_session(sr, recognizer, mic, stop, net_failures)
                 mic_failures = 0
             except Exception:
+                errorlog.silent()
                 mic_failures += 1
                 if mic_failures >= MAX_CONSECUTIVE_FAILURES:
                     return False
@@ -341,6 +365,7 @@ class VoiceController(QObject):
                 self.text_recognized.emit("нет связи с распознаванием", False)
                 return
             except Exception:
+                errorlog.silent()
                 return
             net_failures[0] = 0
             self._dispatch_recognized_text(text)
@@ -418,6 +443,15 @@ class VoiceController(QObject):
     def _dispatch_recognized_text(self, text: str) -> None:
         text = text.strip().lower()
         if not text:
+            return
+        if self._chat_capture_requested:
+            started_listener = self._chat_capture_started_listener
+            self._chat_capture_requested = False
+            self._chat_capture_started_listener = False
+            self.text_recognized.emit(text, True)
+            self.chat_text_recognized.emit(text)
+            if started_listener and not self.pet.voice_enabled:
+                self.stop()
             return
         if self.controller.games.rps_active:  # идёт отсчёт: ждём знак до того, как Георг выдал свой
             move = match_rps_move(text)

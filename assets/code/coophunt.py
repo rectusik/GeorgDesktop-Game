@@ -21,6 +21,8 @@
 
 from __future__ import annotations
 
+import themes
+
 import html
 import math
 import time
@@ -29,9 +31,10 @@ from typing import TYPE_CHECKING
 
 from PyQt6.QtCore import QObject, QTimer
 from PyQt6.QtGui import QCursor
-from PyQt6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QVBoxLayout
+from PyQt6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QSpinBox, QVBoxLayout, QWidget
 
 from games import (
+    FriendInvitePanel,
     HUNT_SHIELD_S,
     HUNT_SPEED_PX_S,
     _PanelWindow,
@@ -58,6 +61,9 @@ WATCHDOG_S = 6.0  # гость: нет итога хоста дольше это
 FRIEND_SMOOTH = 0.4  # плавность движения окна друга между пакетами (доля пути за тик)
 SPEED_MULT = 1.0  # скорость убегания относительно охоты (раунд 1)
 STATUS = "играет в ловлю Георгов 🏹"
+ROUNDS_MIN = 1
+ROUNDS_MAX = 10
+BETWEEN_ROUNDS_S = 3.0  # пауза между раундами серии
 
 
 def _fractions(x: float, y: float) -> tuple[float, float]:
@@ -87,23 +93,40 @@ class CoopHuntPanel(_PanelWindow):
         lay = QVBoxLayout(self)
         self.head = QLabel("")
         self.head.setWordWrap(True)
-        self.head.setStyleSheet("font-weight: bold; font-size: 11pt;")
+        themes.sset(self.head, "font-weight: bold; font-size: 11pt;")
         lay.addWidget(self.head)
         self.roster = QLabel("")
         self.roster.setWordWrap(True)
         lay.addWidget(self.roster)
+        self.invites = FriendInvitePanel()  # друзья онлайн + «➕ Пригласить» (только хосту в лобби)
+        lay.addWidget(self.invites)
+        self.invites.hide()
+        self.rounds_row = QWidget()
+        rr = QHBoxLayout(self.rounds_row)
+        rr.setContentsMargins(0, 0, 0, 0)
+        rr.addWidget(QLabel("Раундов подряд:"))
+        self.spin_rounds = QSpinBox()
+        self.spin_rounds.setRange(ROUNDS_MIN, ROUNDS_MAX)
+        self.spin_rounds.setValue(1)
+        rr.addWidget(self.spin_rounds)
+        rr.addStretch(1)
+        lay.addWidget(self.rounds_row)
+        self.rounds_row.hide()
         self.info = QLabel("")
         self.info.setWordWrap(True)
         self.info.setMinimumHeight(40)
         lay.addWidget(self.info)
         row = QHBoxLayout()
         self.btn_start = QPushButton("▶ Начать")
+        self.btn_replay = QPushButton("🔁 Играть ещё")
+        self.btn_replay.hide()
         self.btn_exit = QPushButton("✖ Закрыть")
         row.addWidget(self.btn_start)
+        row.addWidget(self.btn_replay)
         row.addWidget(self.btn_exit)
         lay.addLayout(row)
         self.btn_exit.clicked.connect(self.close)
-        self.setMinimumWidth(340)
+        self.setMinimumWidth(380)
 
 
 class CoopHuntGame(QObject):
@@ -128,7 +151,7 @@ class CoopHuntGame(QObject):
         self.host_pid = self.my_pid if role == "host" else host_pid
         self.host_name = host_name or self.pet.user_name
         self.finished = False
-        self.phase = "lobby"  # lobby | playing | over
+        self.phase = "lobby"  # lobby | playing | between (пауза серии) | over
 
         # Состояние хоста (источник правды)
         self.players: list[dict] = []
@@ -138,6 +161,12 @@ class CoopHuntGame(QObject):
         self.caught: set[str] = set()
         self.seq = 0
         self.t0 = 0.0  # когда у хоста начинается ловля (после отсчёта)
+        self.rounds_total = 1  # серия раундов (настройка хоста)
+        self.round_no = 0
+        self.wins = 0
+        self.losses = 0
+        self._handled_round = 0  # у какого раунда уже показан итог
+        self._invites_at = 0.0
         self.result = ""  # win | lose | aborted
         self.end_reason = ""
         self.event_text = ""
@@ -169,6 +198,8 @@ class CoopHuntGame(QObject):
         self.panel.btn_exit.setText("✖ Закрыть лобби" if role == "host" else "🚪 Выйти")
         self.panel.btn_start.setVisible(role == "host")
         self.panel.btn_start.clicked.connect(self.start_game)
+        self.panel.btn_replay.clicked.connect(self.replay)
+        self.panel.invites.invite_requested.connect(self._on_invite_click)
         self.panel.closed.connect(self._on_panel_closed)
 
         self.timer = QTimer(self)
@@ -262,6 +293,10 @@ class CoopHuntGame(QObject):
             "in": list(self.order) if self.phase != "lobby" else [],
             "caught": sorted(self.caught),
             "t": round(t, 3),
+            "rounds": self.rounds_total,
+            "round": self.round_no,
+            "wins": self.wins,
+            "losses": self.losses,
             "text": self.event_text,
             "result": self.result,
             "reason": self.end_reason,
@@ -304,12 +339,38 @@ class CoopHuntGame(QObject):
                 self.ui.show_bubble(text, duration_ms=1_800)
         self._caught_view = caught
 
+        if phase == "between":
+            self.phase = "between"
+            self._on_round_end(v)
         if phase == "over":
             self.phase = "over"
             self._on_over(v)
         self._refresh_panel()
 
     # --- Лобби (хост) ---
+
+    def _invite_rows(self) -> list[tuple[str, str, str]]:
+        rows = []
+        for pid, name in self.mp.friend_pids():
+            p = self._player(pid)
+            if p is not None and p["status"] == "joined":
+                state = "in"
+            elif p is not None and p["status"] == "pending":
+                state = "pending"
+            else:
+                state = "free"
+            rows.append((pid, name, state))
+        return rows
+
+    def _refresh_invites(self) -> None:
+        if self.role == "host" and self.panel.invites.isVisible():
+            self.panel.invites.set_friends(self._invite_rows())
+
+    def _on_invite_click(self, pid: str) -> None:
+        err = self.invite(pid)
+        if err:
+            self.ui.show_bubble(f"🏹 {err}", duration_ms=3_000)
+        self._refresh_invites()
 
     def invite(self, pid: str) -> str:
         """Пригласить друга. Возвращает текст ошибки или \"\" при успехе."""
@@ -378,6 +439,10 @@ class CoopHuntGame(QObject):
                 self.players.remove(p)
         self.order = order
         self.caught = set()
+        self.rounds_total = max(ROUNDS_MIN, min(ROUNDS_MAX, self.panel.spin_rounds.value()))
+        self.round_no = 1
+        self.wins = 0
+        self.losses = 0
         self.phase = "playing"
         self.t0 = time.monotonic() + COUNTDOWN_S
         self._publish()
@@ -387,6 +452,7 @@ class CoopHuntGame(QObject):
     def _begin_play(self) -> None:
         self._playing = True
         self._over_handled = False
+        self._rewarded = False  # награда за победу — отдельно за каждый раунд серии
         p = self.ui.pos()
         self._fx, self._fy = float(p.x()), float(p.y())
         self._dir = (0.0, 0.0)
@@ -448,6 +514,13 @@ class CoopHuntGame(QObject):
     def _end_game(self, result: str, reason: str = "", text: str = "") -> None:
         if self.role != "host" or self.phase == "over":
             return
+        if result == "win":
+            self.wins += 1
+        elif result == "lose":
+            self.losses += 1
+        if result in ("win", "lose") and self.round_no < self.rounds_total:
+            self._end_round(result, text)  # серия продолжается: следующий раунд через 3 секунды
+            return
         self.phase = "over"
         self.result = result
         self.end_reason = reason
@@ -455,6 +528,89 @@ class CoopHuntGame(QObject):
         self._publish()
         for delay in (1_500, 3_000):  # итог важен: ещё два повтора, если пакеты потерялись
             QTimer.singleShot(delay, self._resend_final)
+
+    def _end_round(self, result: str, text: str) -> None:
+        """Хост: раунд серии окончен (победа/время). Через BETWEEN_ROUNDS_S секунд стартует следующий."""
+        self.phase = "between"
+        self.result = result
+        self.event_text = text
+        self._publish()
+        QTimer.singleShot(1_500, self._resend_between)
+        QTimer.singleShot(int(BETWEEN_ROUNDS_S * 1000), self._next_round)
+
+    def _resend_between(self) -> None:
+        if self.role == "host" and self.phase == "between":
+            self._send_snapshot(self._snapshot(), burst=False)
+
+    def _next_round(self) -> None:
+        if self.role != "host" or self.phase != "between" or self.finished:
+            return
+        self.round_no += 1
+        self.caught = set()
+        self.result = ""
+        self.phase = "playing"
+        self.t0 = time.monotonic() + COUNTDOWN_S
+        self._publish()
+
+    def _on_round_end(self, v: dict) -> None:
+        """Итог раунда серии (все): без завершения игры — следующий раунд придёт сам."""
+        rnd = int(_num(v.get("round"), 0))
+        if rnd and rnd == self._handled_round:
+            return
+        self._handled_round = rnd
+        result = str(v.get("result", ""))
+        total = int(_num(v.get("rounds"), 1))
+        wins, losses = int(_num(v.get("wins"), 0)), int(_num(v.get("losses"), 0))
+        was_in = self.my_pid in self._in
+        self._stop_play()
+        if result == "win" and was_in and not self._rewarded:
+            self._rewarded = True
+            self.pet.add_xp(WIN_XP)
+            self.games.controller.save_state()
+            head = f"🏹 Раунд {rnd}/{total}: победа! +{WIN_XP} XP"
+        elif result == "win":
+            head = f"🏹 Раунд {rnd}/{total}: победа!"
+        else:
+            head = f"🏹 Раунд {rnd}/{total}: время вышло!"
+        msg = f"{head}\nСчёт серии: {wins}:{losses}. Следующий раунд через {int(BETWEEN_ROUNDS_S)} с..."
+        self.ui.show_bubble(msg, duration_ms=2_800)
+        self.panel.info.setText(msg)
+
+    def replay(self) -> None:
+        """Хост: «🔁 Играть ещё» — все текущие участники возвращаются в лобби, приглашения слать заново не нужно."""
+        if self.role != "host" or self.phase != "over":
+            return
+        self.finished = False
+        self.phase = "lobby"
+        self.order = []
+        self.caught = set()
+        self.result = ""
+        self.end_reason = ""
+        self.event_text = ""
+        self.round_no = 0
+        self.wins = 0
+        self.losses = 0
+        self._revive_local()
+        self.panel.btn_replay.hide()
+        self.panel.btn_start.show()
+        self.panel.btn_exit.setText("✖ Закрыть лобби")
+        self._publish()
+
+    def _revive_local(self) -> None:
+        """Снова в лобби после конца игры (и у хоста, и у гостей)."""
+        self.finished = False
+        self.phase = "lobby"
+        self._over_handled = False
+        self._rewarded = False
+        self._handled_round = 0
+        self._caught_view = set()
+        self._in = []
+        self._t0_local = None
+        self._last_tick = time.monotonic()
+        self.pet.set_speaking(True)
+        self.pet.mp_status = STATUS
+        if not self.timer.isActive():
+            self.timer.start()
 
     def _resend_final(self) -> None:
         if self.role == "host" and self.phase == "over":
@@ -479,9 +635,13 @@ class CoopHuntGame(QObject):
             msg = "🏹 Время вышло — Георги ускользнули! В следующий раз получится!"
         else:
             msg = text or ("🏹 Игра прервана. Без награды." if reason else "🏹 Игра окончена.")
+        total = int(_num(v.get("rounds"), 1))
+        if total > 1 and result in ("win", "lose"):
+            msg += f"\nСерия окончена: побед {int(_num(v.get('wins'), 0))}, поражений {int(_num(v.get('losses'), 0))} (раундов: {total})."
         self.ui.show_bubble(msg, duration_ms=5_000)
         self.panel.info.setText(msg)
         self._finish_local()
+        self.panel.btn_replay.setVisible(self.role == "host" and bool(self._guest_pids()))
 
     # --- Таймер ---
 
@@ -495,6 +655,9 @@ class CoopHuntGame(QObject):
 
         if self.role == "host" and self.phase == "lobby":
             self._host_lobby_tick(now)
+            if now - self._invites_at > 1.0:  # друзья приходят и уходят
+                self._invites_at = now
+                self._refresh_invites()
         t = self.elapsed()
         if self.phase != "playing" or t is None:
             return
@@ -631,10 +794,15 @@ class CoopHuntGame(QObject):
         panel = self.panel
         panel.roster.setText(self._roster_html())
         phase = self.phase
+        host_lobby = self.role == "host" and phase == "lobby" and not self.finished
+        panel.invites.setVisible(host_lobby)
+        panel.rounds_row.setVisible(host_lobby)
+        if host_lobby:
+            panel.invites.set_friends(self._invite_rows())
         if phase == "lobby":
             if self.role == "host":
                 joined = len(self._guest_pids())
-                panel.head.setText("🏹 Лобби: ПКМ по другу → «Пригласить в ловлю Георгов»")
+                panel.head.setText("🏹 Лобби: пригласи друзей кнопкой «➕ Пригласить»")
                 panel.info.setText(f"Игроков: {1 + joined}/{MAX_PLAYERS}. Для старта нужно минимум {MIN_PLAYERS}.")
                 panel.btn_start.setEnabled(joined >= 1)
             else:
@@ -651,7 +819,10 @@ class CoopHuntGame(QObject):
             else:
                 left = max(0.0, GAME_SECONDS - t)
                 shield = f" • 🛡 {max(0.0, HUNT_SHIELD_S - t):0.1f} с" if t < HUNT_SHIELD_S else ""
-                panel.head.setText(f"⏱ {left:0.1f} с • Поймано: {got}/{total}{shield}")
+                series = ""
+                if int(_num(v.get("rounds"), 1)) > 1:
+                    series = f" • Раунд {int(_num(v.get('round'), 1))}/{int(_num(v.get('rounds'), 1))} ({int(_num(v.get('wins'), 0))}:{int(_num(v.get('losses'), 0))})"
+                panel.head.setText(f"⏱ {left:0.1f} с • Поймано: {got}/{total}{shield}{series}")
                 panel.info.setText("Кликай по Георгам друзей — каждого нужно поймать!")
         panel.adjustSize()
 
@@ -681,6 +852,10 @@ class CoopHuntGame(QObject):
                 self._resync_clock(msg)  # повтор того же снимка: подтягиваем только часы
             return
         self.last_seq = max(self.last_seq, seq)
+        if self.finished and str(msg.get("phase")) == "lobby":  # хост нажал «Играть ещё»
+            self._revive_local()
+            self.panel.btn_exit.setText("🚪 Выйти")
+            self.panel.btn_replay.hide()
         self._apply_view(
             {k: v for k, v in msg.items() if k not in ("type", "pid", "name", "host", "to", "session")}
         )
@@ -701,7 +876,7 @@ class CoopHuntGame(QObject):
                 self.players.remove(p)
             self._publish()
             return
-        if self.phase != "playing":
+        if self.phase not in ("playing", "between"):
             return
         p["status"] = "left"
         if pid in self.order:
@@ -710,6 +885,8 @@ class CoopHuntGame(QObject):
         self.ui.show_bubble(f"🚪 {name} вышел из ловли Георгов", duration_ms=2_500)
         if len(self.order) < MIN_PLAYERS:
             self._end_game("aborted", "all_left", f"{name} вышел. Играть больше не с кем. Без награды.")
+        elif self.phase == "between":
+            self._publish()
         elif self.caught >= set(self.order):
             self._end_game("win", text="🏹 Все Георги пойманы!")
         else:

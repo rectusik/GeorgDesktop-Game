@@ -4,7 +4,10 @@
 
 from __future__ import annotations
 
+import errorlog
+
 import datetime
+import math
 import random
 import time
 from pathlib import Path
@@ -32,7 +35,18 @@ SCALE_MIN_LEVEL: dict[str, int] = {
     "grad70": 70,
     "grad80": 80,
     "grad90": 90,
+    "rainbow": 100,
+    "grad120": 120,
+    "grad130": 130,
+    "grad140": 140,
+    "grad150": 150,
+    "grad160": 160,
+    "grad170": 170,
+    "grad180": 180,
+    "mythic200": 200,
 }
+
+STREAK_FREEZE_CAP = 99  # сколько заморозок серии можно хранить
 
 SPRITE_MIN_SIZE = 16
 SPRITE_MAX_SIZE = 512  # верхний лимит кэша (спрайты друзей из мультиплеера)
@@ -70,8 +84,17 @@ PASSIVE_XP_ALONE = 1
 PASSIVE_XP_PER_FRIEND = 1
 PASSIVE_XP_MAX_FRIENDS = 4  # в лобби до 5 игроков: ты + 4 друга -> максимум +4 бонуса
 
-# После 100 уровня шкала всегда полная, а накопленный XP превращается в ЗМ.
-LEGEND_XP_PER_GM = 500
+# Уровни: максимум 200. С 100 уровня опыт больше не повышает уровень сам: он копится, а в окне статистики
+# кнопка «Конвертировать опыт» меняет его либо на следующий уровень, либо на Золотые мандарины.
+MAX_LEVEL = 200
+LEGEND_LEVEL = 100
+LEGEND_XP_PER_GM = 500  # 500 накопленного опыта = 1 ЗМ
+
+# Авто-конвертация опыта (с 100 уровня), ключ "AutoConvert" в save.json.
+AUTO_CONVERT_OFF = "off"  # ручное (по умолчанию): опыт копится, конвертируешь сам
+AUTO_CONVERT_LEVEL = "level"  # опыта хватило на следующий уровень (до 200-го) -> уровень повышается сам
+AUTO_CONVERT_GM = "gm"  # каждые 500 XP сами меняются на 1 ЗМ
+AUTO_CONVERT_MODES = (AUTO_CONVERT_OFF, AUTO_CONVERT_LEVEL, AUTO_CONVERT_GM)
 
 # Моргание: случайный интервал, общая длительность одного моргания, серия «3 раза».
 BLINK_INTERVAL_MIN_MS = 5_000
@@ -132,6 +155,7 @@ def surprise_phase_for(elapsed_s: float) -> int:
 # Ежедневные квесты: каждый день случайный набор из 3 квестов (сохраняется в save.json, QuestsList).
 # Мультиплеерных квестов нет. Все три выполнены -> +QUEST_REWARD_CASES кейса (один раз в день).
 QUEST_REWARD_CASES = 3
+QUEST_GOLD_CASE_CHANCE = 0.20  # каждый кейс за квесты дня с таким шансом золотой (например: 2 обычных + 1 золотой)
 # Одиночные игры, на которые может выпасть квест «N раз именно в эту игру».
 QUEST_SOLO_GAMES: dict[str, str] = {
     "fruit": "«Фрукты»",
@@ -146,10 +170,34 @@ QUEST_ACCEPTS: dict[str, frozenset[str]] = {
     "play_any": frozenset({"play"}),  # любые игры (в т.ч. мультиплеерные, если уж сыграл)
     "play_one": frozenset({"play"}),  # только одна конкретная игра (поле game)
     "fact": frozenset({"fact"}),  # попросить факт
-    "talk": frozenset({"mood", "fact"}),  # ответ на вопрос настроения или факт
+    "talk": frozenset({"mood", "fact", "talk"}),  # общение, вопрос настроения, факт или чат
     "sleep": frozenset({"sleep"}),  # поспать (события раз в минуту сна)
 }
-QUEST_SLEEP_MINUTES: tuple[int, ...] = (3, 5, 8, 10)
+# Сложность квеста по шкале 0–100. Старые квесты (2.1.1) были примерно на 35. Теперь каждый день: лёгкий, средний, сложный.
+QUEST_DIFF_EASY = 25
+QUEST_DIFF_MEDIUM = 40  # чуть сложнее, чем было в 2.1.1
+QUEST_DIFF_HARD = (80, 100)  # сложный: случайно от 80 до 100
+QUEST_DIFF_LEGACY = 35  # квесты из старого сохранения без поля diff
+# Сколько «баллов сложности» стоит одно действие. Цель квеста = сложность / баллы (округлённо, минимум 1).
+# Подобрано так, чтобы средние цели 2.1.1 (кормить 3-4 раза, игры 3, факты 3, сон 6-7 минут) давали около 35.
+QUEST_POINTS_PER_UNIT: dict[str, float] = {
+    "feed": 10.0,
+    "play_any": 12.0,
+    "play_one": 14.0,
+    "fact": 12.0,
+    "talk": 14.0,
+    "sleep": 5.5,  # за минуту сна
+}
+
+
+def quest_target_for(kind: str, difficulty: int) -> int:
+    """Цель квеста (сколько раз / минут) под заданную сложность 0–100."""
+    return max(1, int(difficulty / QUEST_POINTS_PER_UNIT[kind] + 0.5))
+
+
+def quest_difficulty_tag(diff: int) -> str:
+    emoji = "🟢" if diff <= 30 else "🟡" if diff <= 60 else "🔴"
+    return f"{emoji} сложность {diff}/100"
 
 
 def _count_word(n: int, one: str, few: str, many: str) -> str:
@@ -160,7 +208,15 @@ def _count_word(n: int, one: str, few: str, many: str) -> str:
 
 
 def quest_title(quest: dict) -> str:
-    """Читаемое название квеста по его параметрам."""
+    """Читаемое название квеста без приписки сложности."""
+    return _quest_base_title(quest)
+    # base = _quest_base_title(quest)
+    # diff = int(quest.get("diff", QUEST_DIFF_LEGACY) or QUEST_DIFF_LEGACY)
+    # return f"{base} ({quest_difficulty_tag(diff)})"
+
+
+
+def _quest_base_title(quest: dict) -> str:
     kind, n, game = quest["kind"], int(quest["target"]), str(quest.get("game", ""))
     times = f"{n} {_count_word(n, 'раз', 'раза', 'раз')}"
     if kind == "feed":
@@ -179,28 +235,26 @@ def quest_title(quest: dict) -> str:
 
 
 def roll_daily_quests(rng: random.Random | None = None) -> list[dict]:
-    """3 разных квеста из 4 групп (еда / игры / общение / сон). Параметры случайные: каждый день по-разному."""
+    """3 квеста из разных групп (еда / игры / общение / сон): лёгкий (25), средний (40) и сложный (80-100)."""
     rng = rng or random
     groups = rng.sample(["feed", "play", "talk", "sleep"], 3)
+    diffs = [QUEST_DIFF_EASY, QUEST_DIFF_MEDIUM, rng.randint(*QUEST_DIFF_HARD)]
+    rng.shuffle(diffs)  # какая группа получит какую сложность — случайно
     quests: list[dict] = []
-    for group in ("feed", "play", "talk", "sleep"):  # стабильный порядок в окне
-        if group not in groups:
-            continue
+    for group, diff in zip(groups, diffs):
         if group == "feed":
-            quests.append({"kind": "feed", "game": "", "target": rng.randint(2, 5), "progress": 0})
+            kind, game = "feed", ""
         elif group == "play":
             if rng.random() < 0.5:  # «любая игра» или «одна конкретная несколько раз»
-                quests.append({"kind": "play_any", "game": "", "target": rng.randint(2, 4), "progress": 0})
+                kind, game = "play_any", ""
             else:
-                game = rng.choice(list(QUEST_SOLO_GAMES))
-                quests.append({"kind": "play_one", "game": game, "target": rng.randint(2, 3), "progress": 0})
+                kind, game = "play_one", rng.choice(list(QUEST_SOLO_GAMES))
         elif group == "talk":
-            if rng.random() < 0.6:  # только факты или «настроение/факт»
-                quests.append({"kind": "fact", "game": "", "target": rng.randint(2, 4), "progress": 0})
-            else:
-                quests.append({"kind": "talk", "game": "", "target": rng.randint(2, 3), "progress": 0})
+            kind, game = ("fact" if rng.random() < 0.6 else "talk"), ""  # только факты или «настроение/факт»
         else:
-            quests.append({"kind": "sleep", "game": "", "target": rng.choice(QUEST_SLEEP_MINUTES), "progress": 0})
+            kind, game = "sleep", ""
+        quests.append({"kind": kind, "game": game, "target": quest_target_for(kind, diff), "progress": 0, "diff": diff})
+    quests.sort(key=lambda q: q["diff"])  # в окне: от лёгкого к сложному
     return quests
 
 
@@ -222,6 +276,7 @@ def _load_quests(raw: object) -> list[dict] | None:
                 "game": game,
                 "target": target,
                 "progress": max(0, min(target, _int_or_zero(item.get("progress", 0)))),
+                "diff": max(0, min(100, _int_or_zero(item.get("diff", QUEST_DIFF_LEGACY)) or QUEST_DIFF_LEGACY)),
             }
         )
     return result
@@ -230,7 +285,8 @@ def _load_quests(raw: object) -> list[dict] | None:
 # Множители роста требуемого опыта: уровни 1-30 / 31-49 / 50+.
 XP_GROWTH_EARLY = 1.13
 XP_GROWTH_MID = 1.055
-XP_GROWTH_LATE = 1.015
+XP_GROWTH_LATE = 1.015  # уровни 50-99 (не менялись)
+XP_GROWTH_LEGEND = 1.00973  # уровни 100-199: к 200-му уровню нужно ~3000 опыта (на 100-м ~1140)
 
 
 def calc_next_xp(lvl: int) -> int:
@@ -241,8 +297,10 @@ def calc_next_xp(lvl: int) -> int:
             xp *= XP_GROWTH_EARLY
         elif idx <= 49:
             xp *= XP_GROWTH_MID
-        else:
+        elif idx < LEGEND_LEVEL:
             xp *= XP_GROWTH_LATE
+        else:
+            xp *= XP_GROWTH_LEGEND
     return max(1, int(round(xp)))
 
 
@@ -369,6 +427,9 @@ class GeorgPetState(QObject):
     """Хранит состояние Георга, спрайты, анимации, логику сна, XP и казино."""
 
     LEGEND_XP_PER_GM = LEGEND_XP_PER_GM  # доступно как pet.LEGEND_XP_PER_GM (для окна статистики)
+    AUTO_CONVERT_OFF = AUTO_CONVERT_OFF  # режимы авто-конвертации (для окна конвертации)
+    AUTO_CONVERT_LEVEL = AUTO_CONVERT_LEVEL
+    AUTO_CONVERT_GM = AUTO_CONVERT_GM
 
     def __init__(
         self,
@@ -391,21 +452,34 @@ class GeorgPetState(QObject):
 
         # Прогресс и профиль
         self.user_name: str = str(save_data.get("Name", "друг") or "друг")
-        self.user_lvl: int = int(save_data.get("Level", 1) or 1)
-        self.user_xp: int = int(save_data.get("XP", 0) or 0)
+        self.user_bio: str = str(save_data.get("UserBio", "") or "")[:80]
+        # Лимит уровней строгий: 1..MAX_LEVEL (даже если в сохранении лежит больше).
+        self.user_lvl: int = max(1, min(MAX_LEVEL, int(save_data.get("Level", 1) or 1)))
+        self.user_xp: int = max(0, int(save_data.get("XP", 0) or 0))
         try:
             self.golden_tangerines: int = max(0, int(save_data.get("GoldenTangerines", 0) or 0))
         except (TypeError, ValueError):
             self.golden_tangerines = 0
         self.current_size: int = clamp_pet_size(save_data.get("Size", DEFAULT_PET_SIZE))
+        try:
+            close_duration = float(save_data.get("CloseDuration", 1.5))
+        except (TypeError, ValueError):
+            close_duration = 1.5
+        self.close_duration_sec: float = (
+            round(close_duration * 2) / 2 if 0.0 <= close_duration <= 3.0 else 1.5
+        )
         self.dpr: float = 1.0  # devicePixelRatio монитора, на котором стоит Георг
         self.next_lvl_xp: int = calc_next_xp(self.user_lvl)
         self.xp_discount: int = 3 if self.user_name.lower() == "georg2026" else 0
         self.egg_16_given: bool = bool(save_data.get("Egg16", False))
+        auto_mode = str(save_data.get("AutoConvert", AUTO_CONVERT_OFF) or AUTO_CONVERT_OFF)
+        self.auto_convert: str = auto_mode if auto_mode in AUTO_CONVERT_MODES else AUTO_CONVERT_OFF
 
         # Серия и бустеры
         self.last_login_date: str = str(save_data.get("LastLogin", "0"))
         self.login_streak: int = int(save_data.get("Streak", 0) or 0)
+        self.shop_view: str = str(save_data.get("ShopView", "gallery") or "gallery")  # gallery | classic | list
+        self.streak_freezes: int = max(0, min(STREAK_FREEZE_CAP, _int_or_zero(save_data.get("StreakFreezes", 0))))
         self.xp_multiplier: int = 1
         self.booster_timer = QTimer(self)
         self.booster_timer.setSingleShot(True)
@@ -419,11 +493,28 @@ class GeorgPetState(QObject):
         if saved_mult > 1 and saved_left > 0:
             self.xp_multiplier = saved_mult
             self.booster_timer.start(saved_left * 1000)
+        # Запас бустеров: пока работает сильный, слабые ждут своей очереди и время не теряют.
+        self.booster_pool: dict[int, int] = {}
+        raw_pool = save_data.get("BoosterPool")
+        if isinstance(raw_pool, dict):
+            for key, secs in raw_pool.items():
+                try:
+                    m, sc = int(key), int(secs)
+                except (TypeError, ValueError):
+                    continue
+                if m > 1 and sc > 0:
+                    self.booster_pool[m] = self.booster_pool.get(m, 0) + sc
+        if self.booster_pool and not self.booster_timer.isActive():  # запас остался, а активного нет
+            top = max(self.booster_pool)
+            self.xp_multiplier = top
+            self.booster_timer.start(self.booster_pool.pop(top) * 1000)
 
         # Шкала прогресса и радуга
         self.active_scale: str = str(save_data.get("Scale", "auto") or "auto")
-        self.rainbow_active: bool = bool(save_data.get("RainbowOn", True))
         self.rainbow_hue: int = 0
+        # Старый флаг «Радуга вкл» убран: у тех, у кого она была включена на 100+ уровне, радуга становится выбранной шкалой.
+        if save_data.pop("RainbowOn", False) and self.user_lvl >= LEGEND_LEVEL and self.active_scale == "auto":
+            self.active_scale = "rainbow"
         if self.active_scale != "auto" and self.active_scale in SCALE_MIN_LEVEL:
             if self.user_lvl < SCALE_MIN_LEVEL[self.active_scale]:
                 self.active_scale = "auto"
@@ -466,6 +557,7 @@ class GeorgPetState(QObject):
         self.gtss_frame: QPixmap = QPixmap()
         self.secret_frames: list[QPixmap] = []
         self._frames_by_name: dict[str, QPixmap] = {}
+        self._sprites_loaded: bool = False
         self._name_by_key: dict[int, str] = {}
         self.shown_frame_key: int = 0  # cacheKey() кадра, который сейчас показан в UI
         self._preview_key: int | None = None
@@ -524,16 +616,24 @@ class GeorgPetState(QObject):
         self.casino_bonus_9: bool = bool(save_data.get("CasinoBonus9", False))
         self.casino_bonus_15: bool = bool(save_data.get("CasinoBonus15", False))
         self.casino_bonus_20: bool = bool(save_data.get("CasinoBonus20", False))
-        self.casino_boost_pending: bool = False
 
         # Кейсы, ежедневные квесты и звук
         self.cases: int = _int_or_zero(save_data.get("Cases", 0))
+        self.gold_cases: int = _int_or_zero(save_data.get("GoldCases", 0))
+        self.case_pity: int = _int_or_zero(save_data.get("CasePity", 0))  # обычных кейсов подряд без эпика и выше
+        self.gold_pity: int = _int_or_zero(save_data.get("GoldPity", 0))  # золотых кейсов подряд без «имбы»
+        raw_pending = save_data.get("PendingCase")  # кейс, который открывали, но не открыли до конца (выход / вылет)
+        self.pending_case: list[dict] = (
+            [dict(r) for r in raw_pending if isinstance(r, dict)] if isinstance(raw_pending, list) else []
+        )
+        self.pvp_move: bool = False  # идёт ПВП: Георг ходит (медленно), чтобы по нему надо было целиться
         self.quests_date: str = str(save_data.get("QuestsDate", "0") or "0")
         self.quests: list[dict] = _load_quests(save_data.get("QuestsList")) or []
         if not self.quests:
             self.quests_date = "0"  # нет сохранённых квестов (первый запуск / старый save) — выпадут новые
         self.quests_claimed: bool = bool(save_data.get("QuestsClaimed", False))  # кейсы за сегодня уже выданы
         self.sound_enabled: bool = bool(save_data.get("SoundEnabled", True))
+        self.always_on_top: bool = bool(save_data.get("AlwaysOnTop", True))
         self._last_feel_tick: float = time.monotonic()
         self._sleep_quest_s: float = 0.0  # накопленные секунды сна до полной минуты
         self.quests_check_day(save=False)  # save_callback ещё нельзя звать: контроллер не дособран
@@ -641,7 +741,7 @@ class GeorgPetState(QObject):
         игрока (классический по умолчанию). Возвращает id только что выданных скинов.
         """
         fresh = self.unlock_event_skins()
-        self.set_skin(fresh[-1] if fresh else self.saved_skin, persist=False)
+        self.set_skin(fresh[-1] if fresh else self.saved_skin, persist=False, defer_secondary=True)
         return fresh
 
     def unlock_event_skins(self) -> list[str]:
@@ -669,7 +769,9 @@ class GeorgPetState(QObject):
             self.on_skins_changed()
         return True
 
-    def set_skin(self, skin_name: str, persist: bool = True) -> bool:
+    def set_skin(
+        self, skin_name: str, persist: bool = True, defer_secondary: bool = False
+    ) -> bool:
         """Надевает скин. False — скина нет или он не получен."""
         skin_name = normalize_skin_id(skin_name)
         if skin_name not in self.owned_skins:
@@ -687,7 +789,8 @@ class GeorgPetState(QObject):
         self.skin_dir = self.skins_dir / skin_name
         self._preview_key = None
         self._preview_dirty = False
-        self._reload_sprites()
+        self._sprites_loaded = not defer_secondary
+        self._reload_sprites(load_all=not defer_secondary)
 
         if self.on_frame_change and not self.sleeping:
             self._show_frame(self.idle_frame)
@@ -697,27 +800,40 @@ class GeorgPetState(QObject):
             self.on_skins_changed()
         return True
 
-    def _reload_sprites(self) -> None:
-        """Загружает все 15 спрайтов текущего скина в текущем размере и DPR (через кэш)."""
+    def _reload_sprites(self, load_all: bool = True) -> None:
+        """Загружает базовые кадры или все спрайты текущего скина (через кэш)."""
+        names = SKIN_FRAME_FILES if load_all else SKIN_FRAME_FILES[:3]
         frames = {
             name: get_cached_sprite(self.skins_dir, self.skin_name, name, self.current_size, self.dpr)
-            for name in SKIN_FRAME_FILES
+            for name in names
         }
         self._frames_by_name = frames
         self._name_by_key = {pix.cacheKey(): name for name, pix in frames.items()}
 
         self.idle_frame = frames["georg_idle1.png"]
-        self.sleep_frames = [frames[f"georg_sleep{i}.png"] for i in (1, 2, 3)]
+        self.sleep_frames = [frames[f"georg_sleep{i}.png"] for i in (1, 2, 3)] if load_all else []
         self.blink_frames = [
             frames["georg_idle2.png"],
             frames["georg_idle3.png"],
             frames["georg_idle1.png"],
         ]
-        self.eat_frame = frames["georg_eat.png"]
-        self.bye_frame = frames["georg_bye.png"]
-        self.dizz_frame = frames["dizzinnes.png"]
-        self.gtss_frame = frames["gtss.png"]
-        self.secret_frames = [frames[f"georg_secret_{i}.png"] for i in range(1, 6)]
+        self.eat_frame = frames.get("georg_eat.png", QPixmap())
+        self.bye_frame = frames.get("georg_bye.png", QPixmap())
+        self.dizz_frame = frames.get("dizzinnes.png", QPixmap())
+        self.gtss_frame = frames.get("gtss.png", QPixmap())
+        self.secret_frames = [frames[f"georg_secret_{i}.png"] for i in range(1, 6)] if load_all else []
+
+    def load_remaining_sprites(self) -> None:
+        """Load non-idle frames after the pet has appeared."""
+        if self._sprites_loaded:
+            return
+        current_name = self._current_frame_name()
+        self._reload_sprites(load_all=True)
+        self._sprites_loaded = True
+        if self.sleeping and self.sleep_frames:
+            self._show_frame(self.sleep_frames[0])
+        else:
+            self._show_frame(self._frames_by_name.get(current_name, self.idle_frame))
 
     def _show_frame(self, pix: QPixmap) -> None:
         if self.on_frame_change and pix and not pix.isNull():
@@ -729,7 +845,7 @@ class GeorgPetState(QObject):
     def _reload_and_reshow(self) -> None:
         """Перезагружает спрайты (новый размер/DPR) и показывает тот же кадр, что был на экране."""
         name = self._current_frame_name()
-        self._reload_sprites()
+        self._reload_sprites(load_all=self._sprites_loaded)
         prune_sprite_cache(self.current_size, self.dpr)
         self._show_frame(self._frames_by_name.get(name) or self.idle_frame)
 
@@ -783,7 +899,7 @@ class GeorgPetState(QObject):
 
     @staticmethod
     def _golden_reward_for_level(level: int) -> int:
-        """ЗМ за новый уровень: 100 -> 15; каждый 10-й -> 3; каждый 5-й -> 1; остальные -> 0."""
+        """ЗМ за новый уровень: 100 -> 15; каждый 10-й -> 3; каждый 5-й -> 1; остальные -> 0 (до 200 уровня)."""
         if level == 100:
             return 15
         if level % 10 == 0:
@@ -901,10 +1017,18 @@ class GeorgPetState(QObject):
             return
         if self.quests_all_done() and not self.quests_claimed:
             self.quests_claimed = True
-            self.cases += QUEST_REWARD_CASES
-            word = _count_word(QUEST_REWARD_CASES, "Кейс", "Кейса", "Кейсов")
+            gold = sum(1 for _ in range(QUEST_REWARD_CASES) if random.random() < QUEST_GOLD_CASE_CHANCE)
+            normal = QUEST_REWARD_CASES - gold
+            self.cases += normal
+            self.gold_cases += gold
+            parts = []
+            if normal:
+                parts.append(f"{normal} {_count_word(normal, 'Кейс', 'Кейса', 'Кейсов')}")
+            if gold:
+                parts.append(f"🏆 {gold} {_count_word(gold, 'золотой', 'золотых', 'золотых')}")
             lines.append(
-                f"📦 Все квесты дня выполнены! +{QUEST_REWARD_CASES} {word} (всего: {self.cases} шт.)"
+                f"📦 Все квесты дня выполнены! +{' и '.join(parts)} "
+                f"(всего: {self.cases} обычн., {self.gold_cases} золот.)"
             )
         if lines and self.on_toast:
             self.on_toast("\n".join(lines))
@@ -953,11 +1077,11 @@ class GeorgPetState(QObject):
         return self.pvp_rating - before
 
     def xp_progress_text(self) -> str:
-        """Строка прогресса: до следующего уровня или (100+) до следующего Золотого мандарина."""
-        if self.user_lvl >= 100:
-            return f"{self.user_xp}/{LEGEND_XP_PER_GM} опыта до +1 ЗМ"
+        """Строка прогресса: до следующего уровня, а с 100-го — сколько опыта накоплено для конвертации."""
+        if self.user_lvl >= LEGEND_LEVEL:
+            return f"{self.user_xp} XP накоплено (конвертируй в статистике)"
         threshold = max(1, self.next_lvl_xp - self.xp_discount)
-        return f"{self.user_xp}/{threshold} опыта до нового уровня"
+        return f"{self.user_xp}/{threshold} опыта до {self.user_lvl + 1}-го уровня"
 
     def with_xp_progress(self, text: str) -> str:
         """Дописывает к любому сообщению о получении опыта строку текущего прогресса."""
@@ -979,15 +1103,16 @@ class GeorgPetState(QObject):
                 lvl_text = f"🎉 Уровень повышен: {old_lvl} → {self.user_lvl}!"
             lines.append(f"{lvl_text}\n+{earned_gm} ЗМ" if earned_gm > 0 else lvl_text)
 
-        # 100+ уровень: шкала полная, XP копится и каждые 500 даёт +1 ЗМ.
-        legend_gm = self._convert_legend_xp()
-        if legend_gm:
-            lines.append(f"👑 +{legend_gm} ЗМ за {legend_gm * LEGEND_XP_PER_GM} XP")
+        # С 100 уровня: выбранный режим авто-конвертации (ручное / в уровень / в ЗМ).
+        auto_text, auto_leveled = self._apply_auto_convert()
+        if auto_text:
+            lines.append(auto_text)
+            leveled = leveled or auto_leveled
 
         if lines:
             self.save_callback()
             text = "\n".join(lines)
-            if earned_gm > 0 or legend_gm > 0:
+            if earned_gm > 0:
                 text += f"\n(всего: {self.golden_tangerines} шт.)"
             text = self.with_xp_progress(text)
             self._say(text, 4_500)
@@ -998,19 +1123,147 @@ class GeorgPetState(QObject):
         if self.on_stats_refresh:
             self.on_stats_refresh()
 
-    def _convert_legend_xp(self) -> int:
-        """На 100+ уровне меняет каждые 500 XP на 1 ЗМ; остаток XP сохраняется."""
-        if self.user_lvl < 100:
+    def add_word_xp(self) -> None:
+        """+1 XP за своё слово. Бустер действует вдвое слабее: x1=1, x2=1, x4=2, x6=3 (то есть max(1, x // 2))."""
+        mult = self.xp_multiplier if self.booster_timer.isActive() else 1
+        self.add_xp(max(1, mult // 2), raw=True)
+
+    # --- Конвертация опыта (с 100 уровня) ---
+
+    def level_cost(self) -> int:
+        """Сколько опыта стоит следующий уровень (0 — уровень максимальный)."""
+        if self.user_lvl >= MAX_LEVEL:
             return 0
-        gm = self.user_xp // LEGEND_XP_PER_GM
-        if gm > 0:
-            self.user_xp -= gm * LEGEND_XP_PER_GM
-            self.golden_tangerines += gm
-        return gm
+        return max(1, calc_next_xp(self.user_lvl) - self.xp_discount)
+
+    def can_convert_to_level(self) -> bool:
+        return LEGEND_LEVEL <= self.user_lvl < MAX_LEVEL and self.user_xp >= self.level_cost()
+
+    def add_streak_freeze(self, n: int = 1) -> None:
+        """Заморозка серии (из кейса или казино): всегда 1 шт, прощает ровно один пропущенный день."""
+        self.streak_freezes = min(STREAK_FREEZE_CAP, self.streak_freezes + max(0, n))
+
+    def _wrap_max_level(self, text: str) -> str:
+        """Поздравление с 200 уровнем вокруг обычного текста конвертации."""
+        return (
+            f"👑 ТЫ ДОСТИГ КОНЦА, {self.user_name}, ВАААУ ПОЗДРАВЛЯЮ!\n"
+            + text
+            + "\n🎁 Тебе подарена шкала «Хаос Георга» (она уже включена)!"
+        )
+
+    def _convert_one_level(self) -> tuple[int, int]:
+        """Меняет опыт на ОДИН уровень (без сообщений). Возвращает (потрачено XP, получено ЗМ)."""
+        cost = self.level_cost()
+        self.user_xp -= cost
+        self.user_lvl = min(MAX_LEVEL, self.user_lvl + 1)
+        gm = self._golden_reward_for_level(self.user_lvl)
+        self.golden_tangerines += gm
+        self.next_lvl_xp = calc_next_xp(self.user_lvl) if self.user_lvl < MAX_LEVEL else 999999
+        if self.user_lvl >= MAX_LEVEL:
+            self.active_scale = "mythic200"  # подарок за 200 уровень: шкала «Хаос Георга»
+        return cost, gm
+
+    def convert_xp_to_level(self) -> str:
+        """Меняет накопленный опыт на следующий уровень. Возвращает текст результата ('' — нельзя)."""
+        if not self.can_convert_to_level():
+            return ""
+        cost, gm = self._convert_one_level()
+        text = f"🎉 Уровень {self.user_lvl}! (−{cost} XP)"
+        if gm:
+            text += f"\n+{gm} ЗМ"
+        if self.user_lvl >= MAX_LEVEL:
+            text = self._wrap_max_level(text)
+            if self.on_toast:
+                self.on_toast(text)
+        auto_text, _ = self._apply_auto_convert()  # остаток опыта мог попасть под выбранный авто-режим
+        if auto_text:
+            text += "\n" + auto_text
+        self._finish_conversion(text)
+        return text
+
+    def gm_convertible(self) -> int:
+        """Сколько ЗМ можно получить за накопленный опыт (с 100 уровня)."""
+        if self.user_lvl < LEGEND_LEVEL:
+            return 0
+        return self.user_xp // LEGEND_XP_PER_GM
+
+    def convert_xp_to_gm(self, amount: int | None = None) -> str:
+        """Меняет опыт на ЗМ (500 XP = 1 ЗМ). amount=None — максимум. Возвращает текст ('' — нельзя)."""
+        n = self.gm_convertible()
+        if amount is not None:
+            n = min(n, max(0, int(amount)))
+        if n <= 0:
+            return ""
+        self.user_xp -= n * LEGEND_XP_PER_GM
+        self.golden_tangerines += n
+        text = f"🍊 +{n} ЗМ (−{n * LEGEND_XP_PER_GM} XP)\nВсего: {self.golden_tangerines} шт."
+        auto_text, _ = self._apply_auto_convert()
+        if auto_text:
+            text += "\n" + auto_text
+        self._finish_conversion(text)
+        return text
+
+    # --- Авто-конвертация (с 100 уровня) ---
+
+    def set_auto_convert(self, mode: str) -> str:
+        """Выбирает режим авто-конвертации и сразу применяет его к накопленному опыту. Возвращает текст ('' — нечего)."""
+        self.auto_convert = mode if mode in AUTO_CONVERT_MODES else AUTO_CONVERT_OFF
+        text, _ = self._apply_auto_convert()
+        self.save_callback()
+        if text:
+            self._finish_conversion(text)
+        elif self.on_stats_refresh:
+            self.on_stats_refresh()
+        return text
+
+    def _apply_auto_convert(self) -> tuple[str, bool]:
+        """Применяет выбранный режим к накопленному опыту. Возвращает (текст, повысился ли уровень).
+
+        Работает только с 100 уровня и только если режим не «ручное». Ничего не сохраняет и не говорит сам:
+        этим занимается вызывающий код (add_xp / convert_xp_* / set_auto_convert).
+        """
+        if self.user_lvl < LEGEND_LEVEL or self.auto_convert == AUTO_CONVERT_OFF:
+            return "", False
+
+        if self.auto_convert == AUTO_CONVERT_LEVEL:
+            levels = 0
+            spent = 0
+            gm_total = 0
+            while self.user_lvl < MAX_LEVEL and self.user_xp >= self.level_cost():
+                cost, gm = self._convert_one_level()
+                levels += 1
+                spent += cost
+                gm_total += gm
+            if levels <= 0:
+                return "", False
+            if levels == 1:
+                text = f"🔁 Авто-конвертация: уровень {self.user_lvl}! (−{spent} XP)"
+            else:
+                text = f"🔁 Авто-конвертация: +{levels} ур. → {self.user_lvl}! (−{spent} XP)"
+            if gm_total:
+                text += f"\n+{gm_total} ЗМ"
+            if self.user_lvl >= MAX_LEVEL:
+                text = self._wrap_max_level(text)
+            return text, True
+
+        # AUTO_CONVERT_GM
+        n = self.user_xp // LEGEND_XP_PER_GM
+        if n <= 0:
+            return "", False
+        self.user_xp -= n * LEGEND_XP_PER_GM
+        self.golden_tangerines += n
+        return f"🔁 Авто-конвертация: +{n} ЗМ (−{n * LEGEND_XP_PER_GM} XP)", False
+
+    def _finish_conversion(self, text: str) -> None:
+        self.save_callback()
+        if self.on_stats_refresh:
+            self.on_stats_refresh()
+        self._say(text, 4_500)
 
     def check_level_up(self) -> int:
+        """Автоматические повышения только до 100 уровня; дальше опыт копится (см. конвертацию)."""
         earned_gm = 0
-        while self.user_lvl < 100:
+        while self.user_lvl < LEGEND_LEVEL:
             threshold = max(1, self.next_lvl_xp - self.xp_discount)
             if self.user_xp >= threshold:
                 self.user_xp -= threshold
@@ -1020,9 +1273,8 @@ class GeorgPetState(QObject):
             else:
                 break
 
-        if self.user_lvl >= 100:
-            self.user_lvl = 100
-            self.next_lvl_xp = 999999  # остаток XP НЕ сбрасываем — он идёт в ЗМ
+        if self.user_lvl >= LEGEND_LEVEL:
+            self.next_lvl_xp = calc_next_xp(self.user_lvl) if self.user_lvl < MAX_LEVEL else 999999
         return earned_gm
 
     def friend_count(self) -> int:
@@ -1030,6 +1282,7 @@ class GeorgPetState(QObject):
         try:
             n = int(self.friend_count_provider()) if self.friend_count_provider else 0
         except Exception:
+            errorlog.silent()
             return 0
         return max(0, min(PASSIVE_XP_MAX_FRIENDS, n))
 
@@ -1066,18 +1319,53 @@ class GeorgPetState(QObject):
             self._say(f"🎁 Новый скин: {names}! Загляни в «Выбрать скин».", 6_000)
 
     def activate_booster(self, multiplier: int, duration_sec: int) -> None:
-        self.xp_multiplier = multiplier
-        self.booster_timer.start(duration_sec * 1000)
+        """Включает бустер. Время никогда не теряется:
+        • такой же множитель — время складывается;
+        • сильнее текущего — он включается сразу, а остаток текущего уходит в запас;
+        • слабее текущего — уходит в запас и включится, когда закончится сильный.
+        """
+        multiplier = int(multiplier)
+        duration_sec = max(0, int(duration_sec))
+        if multiplier <= 1 or duration_sec <= 0:
+            return
+        if not self.booster_timer.isActive():
+            self.xp_multiplier = multiplier
+            self.booster_timer.start(duration_sec * 1000)
+        else:
+            left = max(0, math.ceil(self.booster_timer.remainingTime() / 1000))
+            cur = self.xp_multiplier
+            if multiplier == cur:
+                self.booster_timer.start((left + duration_sec) * 1000)
+            elif multiplier > cur:
+                self._pool_booster(cur, left)
+                self.xp_multiplier = multiplier
+                self.booster_timer.start(duration_sec * 1000)
+            else:
+                self._pool_booster(multiplier, duration_sec)
         if self.on_stats_refresh:
             self.on_stats_refresh()
 
+    def _pool_booster(self, multiplier: int, seconds: int) -> None:
+        if multiplier > 1 and seconds > 0:
+            self.booster_pool[multiplier] = self.booster_pool.get(multiplier, 0) + seconds
+
+    def booster_pool_total(self) -> int:
+        """Секунд бустеров в запасе (ждут своей очереди)."""
+        return sum(self.booster_pool.values())
+
+    def booster_pool_save(self) -> dict[str, int]:
+        return {str(m): int(sec) for m, sec in self.booster_pool.items() if sec > 0}
+
     def _expire_booster(self) -> None:
         self.xp_multiplier = 1
-        self._say("⚡ Бустер опыта закончился. До следующей серии!", 4_000)
-        if self.casino_boost_pending:
-            self.casino_boost_pending = False
-            self.activate_booster(2, 300)
-            self._say("⚡ Казино: бустер x2 активирован!", 4_000)
+        if self.booster_pool:
+            top = max(self.booster_pool)
+            secs = self.booster_pool.pop(top)
+            self.xp_multiplier = top
+            self.booster_timer.start(secs * 1000)
+            self._say(f"Бустер закончился — включаю запас: x{top} на {secs // 60}:{secs % 60:02d}!", 4_000)
+        else:
+            self._say("Бустер опыта закончился. До следующей серии!", 4_000)
         if self.on_stats_refresh:
             self.on_stats_refresh()
 
@@ -1282,10 +1570,10 @@ class GeorgPetState(QObject):
     def choose_target(self) -> None:
         if self.is_standing:
             return  # продолжит resume_walking()
-        if self.sleeping or self.is_speaking or self.is_dragging:
+        if self.sleeping or (self.is_speaking and not self.pvp_move) or self.is_dragging:
             self.schedule_target(2_000)  # не теряем цепочку ходьбы, пробуем позже
             return
-        if random.randint(1, 100) <= 20:
+        if random.randint(1, 100) <= 20 and not self.pvp_move:
             self.target_paused = True
             self.target_x = None
             self.target_y = None
@@ -1303,7 +1591,7 @@ class GeorgPetState(QObject):
     def step_move(self) -> None:
         if (
             self.sleeping
-            or self.is_speaking
+            or (self.is_speaking and not self.pvp_move)
             or self.is_dragging
             or self.is_standing
             or self.target_paused

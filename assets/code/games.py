@@ -7,6 +7,9 @@
 
 from __future__ import annotations
 
+import ai_chat
+import themes
+
 import collections
 import math
 import random
@@ -26,10 +29,13 @@ from PyQt6.QtGui import (
     QPainterPath,
     QPen,
     QPixmap,
+    QKeySequence,
+    QShortcut,
     QRadialGradient,
 )
 from PyQt6.QtWidgets import (
     QButtonGroup,
+    QCheckBox,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -67,10 +73,10 @@ CASINO_PRIZES = [
     "ничего",
     "ничего",
     "+3 XP",
-    "x2 опыт (5 мин)",
-    "x3 опыт (5 мин)",
-    "x4 опыт (5 мин)",
-    "джекпот x6 опыт (6 мин)",
+    "x2 опыт (4 мин)",
+    "x3 опыт (4 мин)",
+    "x4 опыт (4 мин)",
+    "джекпот x6 опыт (5 мин)",
     "+10 XP",
     "+20 XP",
     "+50 XP",
@@ -81,24 +87,26 @@ CASINO_PRIZES = [
     "+5 ЗМ",
     "джекпот +10 ЗМ",
     "кейс",
+    "заморозка",
 ]
 CASINO_WEIGHTS = [
-    47, 47, 47, 47, 47,  # ничего: 5 x 47 = 235 -> 23.5% (было 5 x 60 = 300)
-    133,  # +3 XP            13.3% (+0.8%: сюда ушли доли от джекпотов)
-    160,  # x2 опыт (5 мин)  16.0%
-    70,  # x3 опыт (5 мин)    7.0%
-    30,  # x4 опыт (5 мин)    3.0%
+    47, 47, 47, 47, 40,  # ничего: 4 x 47 + 40 = 228 -> 22.8% (7 ушло на «заморозку»)
+    138,  # +3 XP            13.8% (+0.5%: сюда ушла доля от «+100 XP»)
+    160,  # x2 опыт (4 мин)  16.0%
+    70,  # x3 опыт (4 мин)    7.0%
+    30,  # x4 опыт (4 мин)    3.0%
     6,  # джекпот x6 (6 мин)  0.6% (было 1.0%)
     110,  # +10 XP           11.0%
     60,  # +20 XP             6.0%
     30,  # +50 XP             3.0%
-    15,  # +100 XP            1.5%
+    10,  # +100 XP            1.0% (было 1.5%)
     3,  # джекпот +1000 XP    0.3% (было 0.5%)
     55,  # +1 ЗМ              5.5%
     27,  # +2 ЗМ              2.7%
     13,  # +5 ЗМ              1.3%
     3,  # джекпот +10 ЗМ      0.3% (было 0.5%)
     50,  # кейс               5.0%
+    7,  # заморозка серии     0.7% (не джекпот; всегда 1 шт)
 ]
 assert len(CASINO_PRIZES) == len(CASINO_WEIGHTS)
 assert sum(CASINO_WEIGHTS) == 1000, "веса казино должны давать ровно 1000 (=100.0%)"
@@ -122,13 +130,13 @@ CASINO_XP_REWARD: dict[str, int] = {
 }
 # Бустеры опыта: ключ приза -> (множитель, секунд).
 CASINO_BOOSTERS: dict[str, tuple[int, int]] = {
-    "x2 опыт (5 мин)": (2, 300),
-    "x3 опыт (5 мин)": (3, 300),
-    "x4 опыт (5 мин)": (4, 300),
-    "джекпот x6 опыт (6 мин)": (6, 360),
+    "x2 опыт (4 мин)": (2, 240),
+    "x3 опыт (4 мин)": (3, 240),
+    "x4 опыт (4 мин)": (4, 240),
+    "джекпот x6 опыт (5 мин)": (6, 300),
 }
 # Если уже идёт бустер не хуже выпавшего, приз добавляет время (секунды) по уровню выпавшего.
-CASINO_BOOSTER_BONUS_SEC: dict[int, int] = {2: 60, 3: 120, 4: 180, 6: 240}
+CASINO_BOOSTER_BONUS_SEC: dict[int, int] = {2: 60, 3: 120, 4: 180, 6: 240}  # (больше не используется: бустеры складываются)
 CASINO_GM_REWARD: dict[str, int] = {
     "+1 ЗМ": 1,
     "+2 ЗМ": 2,
@@ -142,34 +150,35 @@ CASINO_GM_REWARD: dict[str, int] = {
 CASINO_REEL: list[tuple[str, str, str]] = [
     ("😢", "Ничего", "ничего"),
     ("⭐", "+3 XP", "+3 XP"),
-    ("⚡", "x2 опыт (5 мин)", "x2 опыт (5 мин)"),
+    ("🚀", "x2 опыт (4 мин)", "x2 опыт (4 мин)"),
     ("🍊", "+1 Золотой мандарин", "+1 ЗМ"),
     ("🍋", "Ничего", "ничего"),
     ("💰", "+10 XP", "+10 XP"),
-    ("🌟", "x3 опыт (5 мин)", "x3 опыт (5 мин)"),
+    ("🌟", "x3 опыт (4 мин)", "x3 опыт (4 мин)"),
     ("🍊", "+2 Золотых мандарина", "+2 ЗМ"),
     ("🍇", "Ничего", "ничего"),
     ("🔥", "+20 XP", "+20 XP"),
-    ("💥", "x4 опыт (5 мин)", "x4 опыт (5 мин)"),
+    ("💥", "x4 опыт (4 мин)", "x4 опыт (4 мин)"),
     ("🍊", "+5 Золотых мандаринов", "+5 ЗМ"),
     ("❓", "Ничего", "ничего"),
     ("🚀", "+50 XP", "+50 XP"),
-    ("🌠", "👑 ДЖЕКПОТ: x6 опыт (6 мин)!", "джекпот x6 опыт (6 мин)"),
+    ("🌠", "👑 ДЖЕКПОТ: x6 опыт (5 мин)!", "джекпот x6 опыт (5 мин)"),
     ("🍊", "👑 ДЖЕКПОТ: +10 ЗМ!", "джекпот +10 ЗМ"),
     ("📦", "Кейс", "кейс"),
     ("🌑", "Ничего", "ничего"),
     ("🏆", "+100 XP", "+100 XP"),
     ("💎", "Джекпот +1000 XP", "джекпот +1000 XP"),
     ("🎁", "Скин для Георга", "скин"),
+    ("🧊", "Заморозка серии", "заморозка"),
 ]
 
 PRIZE_VISUAL: dict[str, tuple[str, str]] = {
     "ничего": ("😢", "Ничего"),
     "+3 XP": ("⭐", "+3 XP"),
-    "x2 опыт (5 мин)": ("⚡", "x2 опыт (5 мин)"),
-    "x3 опыт (5 мин)": ("🌟", "x3 опыт (5 мин)"),
-    "x4 опыт (5 мин)": ("💥", "x4 опыт (5 мин)"),
-    "джекпот x6 опыт (6 мин)": ("🌠", "👑 ДЖЕКПОТ: x6 опыт (6 мин)!"),
+    "x2 опыт (4 мин)": ("🚀", "x2 опыт (4 мин)"),
+    "x3 опыт (4 мин)": ("🌟", "x3 опыт (4 мин)"),
+    "x4 опыт (4 мин)": ("💥", "x4 опыт (4 мин)"),
+    "джекпот x6 опыт (5 мин)": ("🌠", "👑 ДЖЕКПОТ: x6 опыт (5 мин)!"),
     "+10 XP": ("💰", "+10 XP"),
     "+20 XP": ("🔥", "+20 XP"),
     "+50 XP": ("🚀", "+50 XP"),
@@ -181,6 +190,7 @@ PRIZE_VISUAL: dict[str, tuple[str, str]] = {
     "джекпот +10 ЗМ": ("🍊", "👑 ДЖЕКПОТ: +10 ЗМ!"),
     "скин": ("🎁", "Скин для Георга"),
     "кейс": ("📦", "Кейс"),
+    "заморозка": ("🧊", "Заморозка серии"),
 }
 
 CASINO_ICON_SIZE = 44  # логический размер картинки слота ЗМ, px
@@ -189,6 +199,7 @@ CATCH_SPEED_PX_S = 1440.0  # = 24 px за кадр 16 мс, как в исход
 HUNT_SPEED_PX_S = 420.0  # = 7 px за кадр 16 мс
 # Охота: множитель скорости Георга по раундам (1-й как раньше, дальше быстрее).
 HUNT_ROUND_SPEED: tuple[float, ...] = (1.0, 1.3, 1.6, 1.9, 2.2)
+HUNT_MAX_SIZE = 176  # максимальный размер (хитбокс) Георга в охоте; больше — ужимается на время игры
 HUNT_SHIELD_S = 2.0  # первые секунды раунда Георга нельзя поймать — он успевает убежать
 HUNT_PIN_WINDOW_S = 0.3  # «загнан в угол»: за это время сдвинулся меньше HUNT_PIN_MOVE_PX ...
 HUNT_PIN_MOVE_PX = 14.0
@@ -209,6 +220,66 @@ LIGHT_PANEL_STYLE = (
     "QPushButton:disabled { color: #888888; }"
 )
 
+class FriendInvitePanel(QWidget):
+    """Друзья из мультиплеер-лобби с кнопкой «➕ Пригласить» напротив ника (как в Discord).
+
+    Состояния кнопки: free — «➕ Пригласить», pending — «⏳ Ждём...», in — «✅ В игре», banned — «🚫 Запрещён».
+    """
+
+    invite_requested = pyqtSignal(str)
+    STATES = {
+        "free": ("➕ Пригласить", True),
+        "pending": ("⏳ Ждём...", False),
+        "in": ("✅ В игре", False),
+        "banned": ("🚫 Запрещён", False),
+    }
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 4, 0, 4)
+        lay.setSpacing(3)
+        title = QLabel("👥 Друзья в лобби (онлайн):")
+        themes.sset(title, "font-weight: bold;")
+        lay.addWidget(title)
+        self.empty = QLabel("Пока никого нет: создай или войди в мультиплеер-лобби.")
+        themes.sset(self.empty, "color: #777777; font-size: 9pt;")
+        lay.addWidget(self.empty)
+        self._rows_lay = QVBoxLayout()
+        self._rows_lay.setSpacing(3)
+        lay.addLayout(self._rows_lay)
+        self._rows: dict[str, tuple[QWidget, QLabel, QPushButton]] = {}
+
+    def set_friends(self, rows: list[tuple[str, str, str]]) -> None:
+        """rows: [(pid, ник, состояние)]. Пересоздаёт только изменившиеся строки."""
+        pids = [r[0] for r in rows]
+        for pid in [p for p in self._rows if p not in pids]:
+            widget, _lbl, _btn = self._rows.pop(pid)
+            self._rows_lay.removeWidget(widget)
+            widget.deleteLater()
+        for pid, name, state in rows:
+            if pid not in self._rows:
+                widget = QWidget()
+                h = QHBoxLayout(widget)
+                h.setContentsMargins(0, 0, 0, 0)
+                lbl = QLabel()
+                btn = QPushButton()
+                btn.setMinimumWidth(130)
+                btn.clicked.connect(lambda _c=False, p=pid: self.invite_requested.emit(p))
+                h.addWidget(lbl, 1)
+                h.addWidget(btn)
+                self._rows_lay.addWidget(widget)
+                self._rows[pid] = (widget, lbl, btn)
+            _w, lbl, btn = self._rows[pid]
+            if lbl.text() != name:
+                lbl.setText(name)
+            text, enabled = self.STATES.get(state, self.STATES["free"])
+            if btn.text() != text:
+                btn.setText(text)
+            btn.setEnabled(enabled)
+        self.empty.setVisible(not rows)
+
+
 WINDOW_FLAGS = (
     Qt.WindowType.Window
     | Qt.WindowType.WindowStaysOnTopHint
@@ -219,10 +290,18 @@ WINDOW_FLAGS = (
 
 def get_last_significant_letter(word: str) -> str:
     """Возвращает последнюю букву слова, пропуская ь, ъ, ы."""
-    for ch in reversed(word):
+    for ch in reversed(word.strip().lower()):
         if ch not in ("ь", "ъ", "ы"):
             return ch
     return ""
+
+
+def normalize_word(word: str) -> str:
+    return word.strip().lower()
+
+
+def word_key(word: str) -> str:
+    return normalize_word(word).replace("ё", "е")
 
 
 def load_word_list(path: Path) -> list[str]:
@@ -234,18 +313,20 @@ def load_word_list(path: Path) -> list[str]:
         raw = path.read_text(encoding="cp1251")
     except OSError:
         return []
-    return [w.strip().lower() for w in raw.splitlines() if w.strip()]
+    return [normalize_word(w) for w in raw.splitlines() if w.strip()]
 
 
 def check_word_move(word: str, word_set: set[str], used: list[str], last_letter: str) -> str | None:
     """Проверка хода в слова. Возвращает текст ошибки или None, если ход валиден."""
+    word = normalize_word(word)
     if not word:
         return "Введи слово."
-    if word not in word_set:
-        return f'Я не знаю такое слово: "{word}"'
-    if word in used:
+    key = word_key(word)
+    if any(key == word_key(previous) for previous in used):
         return "Это слово уже было."
-    if last_letter and word[0] != last_letter:
+    if key not in word_set and not any(word_key(item) == key for item in word_set):
+        return f'Я не знаю такое слово: "{word}"'
+    if last_letter and not key.startswith(word_key(last_letter)):
         return f'Нужно слово на "{last_letter}"'
     return None
 
@@ -285,7 +366,7 @@ class _PanelWindow(QWidget):
         self.setWindowTitle(title)
         self.setWindowFlags(WINDOW_FLAGS)
         if light:
-            self.setStyleSheet(LIGHT_PANEL_STYLE)
+            themes.sset(self, LIGHT_PANEL_STYLE)
         self._closed_emitted = False
 
     def closeEvent(self, event) -> None:
@@ -307,7 +388,7 @@ class FruitGameWindow(_PanelWindow):
 
         lay = QVBoxLayout(self)
         self.question = QLabel("Какой фрукт я загадал?")
-        self.question.setStyleSheet("font-weight: bold; font-size: 11pt;")
+        themes.sset(self.question, "font-weight: bold; font-size: 11pt;")
         self.timer_lbl = QLabel("")
         self.edit = QLineEdit()
         self.edit.returnPressed.connect(self.guess)
@@ -364,7 +445,7 @@ class FruitGameWindow(_PanelWindow):
 
     def hint(self) -> None:
         if self.round_active:
-            self.feedback.setStyleSheet("color: #1E5AA8; font-weight: bold;")
+            themes.sset(self.feedback, "color: #1E5AA8; font-weight: bold;")
             self.feedback.setText("💡 Возможные фрукты: " + ", ".join(FRUIT_LIST))
 
     def guess(self) -> None:
@@ -393,7 +474,7 @@ class FruitGameWindow(_PanelWindow):
         self.edit.setEnabled(False)
         self.btn_guess.setEnabled(False)
         self.btn_hint.setEnabled(False)
-        self.feedback.setStyleSheet(f"color: {color}; font-weight: bold;")
+        themes.sset(self.feedback, f"color: {color}; font-weight: bold;")
         self.feedback.setText(text)
         self.btn_again.show()
 
@@ -413,8 +494,13 @@ class WordGameWindow(_PanelWindow):
         lay = QVBoxLayout(self)
         self.prompt = QLabel("")
         self.prompt.setWordWrap(True)
-        self.prompt.setStyleSheet("font-weight: bold; font-size: 11pt;")
+        themes.sset(self.prompt, "font-weight: bold; font-size: 11pt;")
         lay.addWidget(self.prompt)
+
+        self.less_thinking = QCheckBox("Меньше думай")
+        self.less_thinking.setChecked(False)
+        self.less_thinking.hide()
+        lay.addWidget(self.less_thinking)
 
         self.log = QPlainTextEdit()
         self.log.setReadOnly(True)
@@ -461,7 +547,7 @@ class WordGameWindow(_PanelWindow):
         self.log.appendPlainText(line)
 
     def show_feedback(self, text: str, color: str = "#1E1E1E") -> None:
-        self.feedback.setStyleSheet(f"color: {color}; font-weight: bold;")
+        themes.sset(self.feedback, f"color: {color}; font-weight: bold;")
         self.feedback.setText(text)
 
 
@@ -469,28 +555,50 @@ class WordGameWindow(_PanelWindow):
 
 
 class SoloWordGame(QObject):
+    ai_word_result = pyqtSignal(int, object, object)
+    noun_validation_result = pyqtSignal(int, str, object, object)
+
     def __init__(self, games: "GameController", words: list[str]) -> None:
         super().__init__(games)
         self.games = games
         self.pet = games.pet
-        self.words = words
-        self.word_set = set(words)
+        self.words = [normalize_word(word) for word in words]
+        self.word_set = {word_key(word) for word in self.words}
         self.used: list[str] = []
+        self.used_keys: set[str] = set()
+        self._validated_words: set[str] = set()
         self.last_letter = ""
         self.player_words = 0
         self.finished = False
         self._thinking = False
+        self._fatigue_threshold = 80
+        self._word_request_id = 0
+        self._validation_request_id = 0
+        self._pending_validation_word = ""
+        self._validation_prompt = ""
+        self._pending_correction_note = ""
+        self._word_timeout = QTimer(self)
+        self._word_timeout.setSingleShot(True)
+        self._word_timeout.timeout.connect(self._on_word_timeout)
+        self._validation_timeout = QTimer(self)
+        self._validation_timeout.setSingleShot(True)
+        self._validation_timeout.timeout.connect(self._on_validation_timeout)
+        self.ai_word_result.connect(self._on_ai_word_result)
+        self.noun_validation_result.connect(self._on_noun_validation_result)
 
         self.window = WordGameWindow("🎯 Слова", "🏳 Сдаться")
+        self.window.less_thinking.setChecked(False)
         self.window.submitted.connect(self.submit_text)
         self.window.give_up_requested.connect(self._on_give_up)
         self.window.closed.connect(self._on_window_closed)
 
     def start(self) -> None:
+        self._fatigue_threshold = random.randint(45, 80)
         self.pet.set_speaking(True)
         self.pet.mp_status = "играет в Слова 🎯"
         self.games.word_game_active = True
         self.games._voice_word_callback = self.submit_text
+        self.window.less_thinking.show()
         self.window.set_prompt("Введи слово для начала:")
         self.window.set_input_enabled(True)
         self.window.resize(self.window.sizeHint())
@@ -501,8 +609,44 @@ class SoloWordGame(QObject):
     def submit_text(self, raw: str) -> None:
         if self.finished or self._thinking:
             return
-        word = raw.strip().lower()
+        word = normalize_word(raw)
         if not word:
+            return
+        key = word_key(word)
+        if key in self.used_keys:
+            self.window.show_feedback("Это слово уже было.", "#C0392B")
+            return
+        suspicious = ai_chat.has_suspicious_word_variant(word, self.used)
+        needs_validation = (
+            (key not in self.word_set or suspicious)
+            and key not in self._validated_words
+            and not self.window.less_thinking.isChecked()
+        )
+        if (
+            self.last_letter
+            and not key.startswith(word_key(self.last_letter))
+            and not needs_validation
+        ):
+            self.window.show_feedback(f'Нужно слово на "{self.last_letter}"', "#C0392B")
+            return
+        if needs_validation:
+            self._thinking = True
+            self._validation_request_id += 1
+            request_id = self._validation_request_id
+            self._pending_validation_word = word
+            self._validation_prompt = self.window.prompt.text()
+            self.window.set_input_enabled(False)
+            self.window.set_prompt("Проверяю слово...")
+            self.window.less_thinking.setEnabled(False)
+            self._validation_timeout.start(ai_chat.WORD_TIMEOUT_S * 1_000)
+            ai_chat.run_async(
+                lambda: ai_chat.correct_russian_noun(
+                    word, ai_chat.WORD_TIMEOUT_S, used_words=list(self.used)
+                ),
+                lambda valid, error: self.noun_validation_result.emit(
+                    request_id, word, valid, error
+                ),
+            )
             return
         err = check_word_move(word, self.word_set, self.used, self.last_letter)
         if err:
@@ -510,13 +654,14 @@ class SoloWordGame(QObject):
             return
 
         self.used.append(word)
+        self.used_keys.add(key)
+        self._validated_words.discard(key)
         self.last_letter = get_last_significant_letter(word)
         self.player_words += 1
         self.window.add_log(f"Ты: {word}")
         self.window.show_feedback("", "#1E1E1E")
-        if self.player_words % 2 == 0:
-            self.pet.add_xp(1)
-            self.games.controller.save_state()
+        self.pet.add_word_xp()  # +1 XP за каждое слово (бустер действует вдвое слабее)
+        self.games.controller.save_state()
 
         if not self._candidates():
             self.pet.add_xp(10)
@@ -533,31 +678,131 @@ class SoloWordGame(QObject):
         self._thinking = True
         self.window.set_input_enabled(False)
         self.window.set_prompt("Георг думает... 🤔")
-        QTimer.singleShot(600, self._georg_reply)
+        self.window.less_thinking.setEnabled(False)
+        if self.window.less_thinking.isChecked():
+            self._georg_reply()
+        else:
+            QTimer.singleShot(600, self._georg_reply)
 
     def _candidates(self) -> list[str]:
         return [
-            w for w in self.words if w not in self.used and w.startswith(self.last_letter)
+            w
+            for w in self.words
+            if word_key(w) not in self.used_keys
+            and word_key(w).startswith(word_key(self.last_letter))
         ]
 
     def _georg_reply(self) -> None:
+        if self.finished:
+            return
+        if len(self.used) >= self._fatigue_threshold:
+            self._player_wins(
+                "Ох, я что-то устал столько слов вспоминать... Сдаюсь, твоя победа! 🍊 +10 XP"
+            )
+            return
+        candidates = self._candidates()
+        if not candidates:
+            self._player_wins()
+            return
+        if self.window.less_thinking.isChecked():
+            self._choose_georg_word(random.choice(candidates))
+            return
+        self._word_request_id += 1
+        request_id = self._word_request_id
+        required_letter = self.last_letter
+        used_words = list(self.used)
+        self._word_timeout.start(ai_chat.WORD_TIMEOUT_S * 1_000)
+        ai_chat.run_async(
+            lambda: ai_chat.request_word(required_letter, used_words),
+            lambda word, error: self.ai_word_result.emit(request_id, word, error),
+        )
+
+    def _on_validation_timeout(self) -> None:
+        request_id = self._validation_request_id
+        self._on_noun_validation_result(
+            request_id, self._pending_validation_word, False, None
+        )
+
+    def _on_noun_validation_result(
+        self, request_id: int, word: str, valid: object, _error: object
+    ) -> None:
+        if self.finished or request_id != self._validation_request_id or not self._thinking:
+            return
+        self._validation_timeout.stop()
+        self._validation_request_id += 1
         self._thinking = False
+        self.window.set_prompt(self._validation_prompt)
+        self._pending_validation_word = ""
+        self.window.less_thinking.setEnabled(True)
+        canonical = normalize_word(valid) if isinstance(valid, str) else (
+            word if valid is True else ""
+        )
+        if canonical:
+            canonical_key = word_key(canonical)
+            if canonical_key in self.used_keys:
+                self.window.show_feedback("Это слово уже было.", "#C0392B")
+                self.window.set_input_enabled(True)
+                return
+            if self.last_letter and not canonical_key.startswith(word_key(self.last_letter)):
+                self.window.show_feedback(f'Нужно слово на "{self.last_letter}"', "#C0392B")
+                self.window.set_input_enabled(True)
+                return
+            self.word_set.add(canonical_key)
+            self._validated_words.add(canonical_key)
+            if canonical_key != word_key(word):
+                self._pending_correction_note = f"{canonical.capitalize()} (так правильно 😉)"
+            self.submit_text(canonical)
+            return
+        self.window.show_feedback(
+            f'Я не знаю такое слово: "{word}"', "#C0392B"
+        )
+        self.window.set_input_enabled(True)
+
+    def _on_word_timeout(self) -> None:
+        self._word_request_id += 1
+        self._choose_georg_word(None)
+
+    def _on_ai_word_result(self, request_id: int, word: object, _error: object) -> None:
+        if self.finished or request_id != self._word_request_id or not self._thinking:
+            return
+        self._word_timeout.stop()
+        self._choose_georg_word(word if isinstance(word, str) else None)
+
+    def _player_wins(self, message: str | None = None) -> None:
+        self._thinking = False
+        self.pet.add_xp(10)
+        self.games.controller.save_state()
+        self.window.show_feedback(
+            self.pet.with_xp_progress(
+                message or "🏆 У меня кончились слова. Ты победил! +10 XP"
+            ),
+            "#1E8E3E",
+        )
+        self._finish()
+
+    def _choose_georg_word(self, requested: str | None) -> None:
         if self.finished:
             return
         candidates = self._candidates()
         if not candidates:
-            self.pet.add_xp(10)
-            self.games.controller.save_state()
-            self.window.show_feedback(
-                self.pet.with_xp_progress("🏆 У меня кончились слова. Ты победил! +10 XP"), "#1E8E3E"
-            )
-            self._finish()
+            self._player_wins()
             return
-        chosen = random.choice(candidates)
+        chosen = requested if requested in candidates else random.choice(candidates)
+        err = check_word_move(chosen, self.word_set, self.used, self.last_letter)
+        if err:
+            chosen = random.choice(candidates)
+        self._thinking = False
+        self.window.less_thinking.setEnabled(True)
         self.used.append(chosen)
+        self.used_keys.add(word_key(chosen))
         self.last_letter = get_last_significant_letter(chosen)
         self.window.add_log(f"Георг: {chosen}")
-        self.window.set_prompt(f"Моё слово — {chosen.capitalize()}! Тебе на {self.last_letter.upper()}")
+        correction = self._pending_correction_note
+        self._pending_correction_note = ""
+        prefix = f"{correction} — " if correction else ""
+        self.window.set_prompt(
+            f"{prefix}моё слово: {chosen.capitalize()}! Тебе на {self.last_letter.upper()}"
+        )
         self.window.set_input_enabled(True)
 
     def _on_give_up(self) -> None:
@@ -571,6 +816,11 @@ class SoloWordGame(QObject):
         if self.finished:
             return
         self.finished = True
+        self._word_timeout.stop()
+        self._validation_timeout.stop()
+        self._word_request_id += 1
+        self._validation_request_id += 1
+        self.window.less_thinking.setEnabled(False)
         self.games.word_game_active = False
         self.games._voice_word_callback = None
         self.pet.mp_status = ""
@@ -626,18 +876,18 @@ class RpsGameWindow(_PanelWindow):
 
         self.score_lbl = QLabel("")
         self.score_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.score_lbl.setStyleSheet("font-weight: bold; font-size: 11pt;")
+        themes.sset(self.score_lbl, "font-weight: bold; font-size: 11pt;")
         lay.addWidget(self.score_lbl)
 
         self.count_lbl = QLabel("")
         self.count_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.count_lbl.setMinimumHeight(72)
-        self.count_lbl.setStyleSheet("font-size: 44pt; font-weight: bold; color: #C0392B;")
+        themes.sset(self.count_lbl, "font-size: 44pt; font-weight: bold; color: #C0392B;")
         lay.addWidget(self.count_lbl)
 
         self.georg_lbl = QLabel("Георг: ❔")
         self.georg_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.georg_lbl.setStyleSheet("font-size: 12pt; font-weight: bold;")
+        themes.sset(self.georg_lbl, "font-size: 12pt; font-weight: bold;")
         lay.addWidget(self.georg_lbl)
 
         self.feedback = QLabel("")
@@ -652,7 +902,7 @@ class RpsGameWindow(_PanelWindow):
             emoji, title = RPS_VIEW[move]
             btn = QPushButton(f"{emoji}\n{title}")
             btn.setMinimumHeight(56)
-            btn.setStyleSheet("QPushButton { font-size: 11pt; font-weight: bold; }")
+            themes.sset(btn, "QPushButton { font-size: 11pt; font-weight: bold; }")
             btn.clicked.connect(lambda _c=False, m=move: self.move_chosen.emit(m))
             self.move_buttons[move] = btn
             row.addWidget(btn)
@@ -682,7 +932,7 @@ class RpsGameWindow(_PanelWindow):
         self.georg_lbl.setText(text)
 
     def set_feedback(self, text: str, color: str = "#1E1E1E") -> None:
-        self.feedback.setStyleSheet(f"color: {color}; font-weight: bold;")
+        themes.sset(self.feedback, f"color: {color}; font-weight: bold;")
         self.feedback.setText(text)
 
     def set_buttons_enabled(self, enabled: bool) -> None:
@@ -886,7 +1136,7 @@ class MiniGameHUD(QWidget):
             | Qt.WindowType.WindowDoesNotAcceptFocus
         )
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
-        self.setStyleSheet(
+        themes.sset(self, 
             "QWidget#MiniGameHUD { background-color: #FFFFD8; border: 1px solid #888; "
             "border-radius: 6px; } QLabel { color: #1E1E1E; } "
             "QPushButton { background-color: #FFFDF0; color: #1E1E1E; border: 1px solid #999; "
@@ -897,7 +1147,7 @@ class MiniGameHUD(QWidget):
         lay.setContentsMargins(10, 8, 10, 8)
         self.title_lbl = QLabel(title)
         self.title_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.title_lbl.setStyleSheet("font-weight: bold; font-size: 11pt;")
+        themes.sset(self.title_lbl, "font-weight: bold; font-size: 11pt;")
         self.info_lbl = QLabel("")
         self.info_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.info_lbl.setMinimumWidth(300)
@@ -1053,6 +1303,183 @@ class _RoundGame(QObject):
 
     def _after_result(self) -> None:
         raise NotImplementedError
+
+
+class FallingItemOverlay(QWidget):
+    """Click-through transparent layer for falling catch-game objects."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+            | Qt.WindowType.WindowDoesNotAcceptFocus
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        self.items: list[dict[str, float | str]] = []
+
+    def set_items(self, items: list[dict[str, float | str]]) -> None:
+        self.items = items
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+        painter.setFont(QFont(themes.font_family(), 27))
+        origin = self.geometry().topLeft()
+        for item in self.items:
+            x = float(item["x"]) - origin.x()
+            y = float(item["y"]) - origin.y()
+            painter.drawText(
+                QRectF(x - 22, y - 22, 44, 44),
+                int(Qt.AlignmentFlag.AlignCenter),
+                str(item["emoji"]),
+            )
+        painter.end()
+
+
+class CatchMandarinsGame(_RoundGame):
+    TITLE = "🍊 Лови мандарины!"
+    STATUS = "ловит мандарины 🍊"
+    ROUND_SECONDS = 25.0
+    ITEM_SIZE = 38.0
+
+    def __init__(self, games: "GameController") -> None:
+        super().__init__(games)
+        self.score = 0
+        self.items: list[dict[str, float | str]] = []
+        self.play_area = available_geometry_for(self.ui.frameGeometry().center())
+        self.overlay = FallingItemOverlay()
+        self.next_spawn = 0.0
+        self.gold_spawned = 0
+        self.gold_limit = random.randint(1, 2)
+        self.keyboard_x: float | None = None
+        self.keyboard_until = 0.0
+        self.left_shortcut = QShortcut(QKeySequence("Left"), self.hud)
+        self.right_shortcut = QShortcut(QKeySequence("Right"), self.hud)
+        for shortcut in (self.left_shortcut, self.right_shortcut):
+            shortcut.setContext(Qt.ShortcutContext.ApplicationShortcut)
+            shortcut.setAutoRepeat(True)
+        self.left_shortcut.activated.connect(lambda: self._move_with_key(-1))
+        self.right_shortcut.activated.connect(lambda: self._move_with_key(1))
+
+    def begin(self) -> None:
+        self.pet.set_speaking(True)
+        self.pet.mp_status = self.STATUS
+        self.play_area = available_geometry_for(self.ui.frameGeometry().center())
+        self.overlay.setGeometry(self.play_area)
+        self.overlay.show()
+        self.hud.place_top_center()
+        self.hud.show()
+        self.round_started = time.monotonic()
+        self.next_spawn = self.round_started
+        self.state = "chase"
+        self._fx = float(self.ui.x())
+        self._fy = float(self.play_area.bottom() - self.pet.current_size + 1)
+        self.ui.move(round(self._fx), round(self._fy))
+        self.ui.show_bubble(
+            "🍊 Лови мандарины! Обычные дают очко, золотые — три и +1 ЗМ, бомбы с перцем отнимают два.",
+            duration_ms=4_000,
+        )
+        self._last_tick = self.round_started
+        self.timer.start()
+
+    def _move_with_key(self, direction: int) -> None:
+        if self.finished or self.state != "chase":
+            return
+        if self.keyboard_x is None:
+            self.keyboard_x = self._fx + self.pet.current_size / 2
+        self.keyboard_x += direction * max(20, self.pet.current_size * 0.22)
+        self.keyboard_until = time.monotonic() + 1.0
+
+    def _spawn_item(self, now: float) -> None:
+        if len(self.items) >= 18:
+            return
+        kind = "normal"
+        emoji = "🍊"
+        roll = random.random()
+        if self.gold_spawned < self.gold_limit and roll < 0.055:
+            kind, emoji = "gold", "✨"
+            self.gold_spawned += 1
+        elif roll < 0.20:
+            kind, emoji = "hazard", random.choice(("💣", "🌶️"))
+        x = random.uniform(self.play_area.left() + self.ITEM_SIZE, self.play_area.right() - self.ITEM_SIZE)
+        self.items.append(
+            {
+                "x": x,
+                "y": float(self.play_area.top() - self.ITEM_SIZE),
+                "speed": random.uniform(190.0, 330.0),
+                "emoji": emoji,
+                "kind": kind,
+            }
+        )
+        self.next_spawn = now + random.uniform(0.30, 0.62)
+
+    def _chase_tick(self, now: float, dt: float) -> None:
+        elapsed = now - self.round_started
+        if now >= self.next_spawn:
+            self._spawn_item(now)
+
+        size = self.pet.current_size
+        if self.keyboard_x is not None and now < self.keyboard_until:
+            target_x = self.keyboard_x - size / 2
+        else:
+            self.keyboard_x = None
+            target_x = QCursor.pos().x() - size / 2
+        target_x = max(self.play_area.left(), min(self.play_area.right() - size + 1, target_x))
+        self._fx = target_x
+        self._fy = float(self.play_area.bottom() - size + 1)
+        self.ui.move(round(self._fx), round(self._fy))
+
+        remaining: list[dict[str, float | str]] = []
+        pet_rect = QRectF(self._fx, self._fy, size, size)
+        for item in self.items:
+            item["y"] = float(item["y"]) + float(item["speed"]) * dt
+            item_rect = QRectF(
+                float(item["x"]) - self.ITEM_SIZE / 2,
+                float(item["y"]) - self.ITEM_SIZE / 2,
+                self.ITEM_SIZE,
+                self.ITEM_SIZE,
+            )
+            if pet_rect.intersects(item_rect):
+                kind = str(item["kind"])
+                if kind == "normal":
+                    self.score += 1
+                elif kind == "gold":
+                    self.score += 3
+                    self.pet.golden_tangerines += 1
+                    self.controller.save_state()
+                    if self.pet.on_stats_refresh:
+                        self.pet.on_stats_refresh()
+                else:
+                    self.score -= 2
+            elif float(item["y"]) < self.play_area.bottom() + self.ITEM_SIZE:
+                remaining.append(item)
+        self.items = remaining
+        self.overlay.set_items(self.items)
+        self.hud.set_info(f"Очки: {self.score}  •  ⏱ {max(0.0, self.ROUND_SECONDS - elapsed):0.1f} с")
+        if elapsed >= self.ROUND_SECONDS:
+            self.finish()
+
+    def _announce_round(self) -> None:
+        pass
+
+    def _after_result(self) -> None:
+        pass
+
+    def _on_finished(self) -> None:
+        self.overlay.close()
+        self.overlay.deleteLater()
+        if self.score >= 15:
+            self.pet.add_xp(6)
+            self.controller.save_state()
+            text = self.pet.with_xp_progress(f"Раунд окончен! {self.score} очков — +6 XP! 🍊")
+        else:
+            text = f"Раунд окончен! Твой счёт: {self.score}. В следующий раз поймаешь больше! 🍊"
+        self.ui.show_bubble(text, duration_ms=4_500)
 
 
 # Поймай курсор: множитель скорости Георга по раундам (было ×1.0 во всех).
@@ -1224,12 +1651,14 @@ class HuntGame(_RoundGame):
 
     def begin(self) -> None:
         pet = self.pet
-        # Запоминаем размер игрока и молча ставим стандартный: большого Георга ловить слишком легко.
-        if pet.size_before_game is None and pet.current_size != DEFAULT_PET_SIZE:
+        # Большого Георга ловить слишком легко: всё, что больше HUNT_MAX_SIZE, молча ужимаем до него и после игры
+        # возвращаем. Георга поменьше (или не больше 176) не трогаем: хитбокс = его настоящий размер.
+        if pet.size_before_game is None and pet.current_size > HUNT_MAX_SIZE:
             pet.size_before_game = pet.current_size
-            pet.set_size(DEFAULT_PET_SIZE)
+            pet.set_size(HUNT_MAX_SIZE)
             if pet.on_stats_refresh:
                 pet.on_stats_refresh()
+        self._origin_pos = self.ui.pos()  # куда вернуть питомца после игры (может быть второй монитор)
         super().begin()
 
     def _on_finished(self) -> None:
@@ -1242,7 +1671,11 @@ class HuntGame(_RoundGame):
             self.controller.save_state()
             if pet.on_stats_refresh:
                 pet.on_stats_refresh()
-        self.ui.move(100, 100)
+        origin = getattr(self, "_origin_pos", None)
+        if origin is not None:  # возвращаем туда, где питомец сидел до игры (в пределах экрана)
+            self.ui.move(clamp_to_screen(origin.x(), origin.y(), self.ui.width(), self.ui.height(), origin))
+        else:
+            self.ui.move(100, 100)
 
     # --- Раунды ---
 
@@ -1446,7 +1879,7 @@ class CasinoWindow(_PanelWindow):
         super().__init__("🎰 Казино Георга", light=False)
         self.games = games
         self.pet = games.pet
-        self.setStyleSheet(
+        themes.sset(self, 
             "QWidget#GamePanel { background-color: #1a1a2e; } "
             "QLabel { color: #FFD700; } "
             "QRadioButton { color: #E8E8F4; font-size: 12px; font-weight: bold; spacing: 6px; "
@@ -1492,10 +1925,10 @@ class CasinoWindow(_PanelWindow):
 
         head = QHBoxLayout()
         title = QLabel("🎰 Казино Георга 🎰")
-        title.setStyleSheet("font-size: 16px; font-weight: bold; color: #FFD700;")
+        themes.sset(title, "font-size: 16px; font-weight: bold; color: #FFD700;")
         self.spins_lbl = QLabel("")
         self.spins_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        self.spins_lbl.setStyleSheet(
+        themes.sset(self.spins_lbl, 
             "font-size: 14px; font-weight: bold; color: #FFFFFF; background-color: #2b2b52; "
             "border: 1px solid #FFD700; border-radius: 6px; padding: 3px 8px;"
         )
@@ -1512,13 +1945,13 @@ class CasinoWindow(_PanelWindow):
             lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
             if offset == 0:
                 lbl.setFrameShape(QFrame.Shape.Box)
-                lbl.setStyleSheet(
+                themes.sset(lbl, 
                     "font-size: 28px; font-weight: bold; color: #FFFFFF; "
                     "background-color: #2b2b52; border: 2px solid #FFD700; "
                     "border-radius: 8px; min-width: 56px; min-height: 56px;"
                 )
             else:
-                lbl.setStyleSheet(
+                themes.sset(lbl, 
                     "font-size: 20px; color: #8888AA; background-color: #141426; "
                     "border: 1px solid #333355; border-radius: 6px; "
                     "min-width: 46px; min-height: 50px;"
@@ -1529,14 +1962,14 @@ class CasinoWindow(_PanelWindow):
 
         self.pointer_lbl = QLabel("Наведено: —")
         self.pointer_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.pointer_lbl.setStyleSheet(
+        themes.sset(self.pointer_lbl, 
             "font-size: 13px; font-weight: bold; color: #FFE680; padding: 4px;"
         )
         lay.addWidget(self.pointer_lbl)
 
         # Выбор скорости прокрутки
         speed_box = QFrame()
-        speed_box.setStyleSheet(
+        themes.sset(speed_box, 
             "QFrame { background-color: #22223f; border: 1px solid #3d3d70; border-radius: 8px; }"
         )
         speed_lay = QVBoxLayout(speed_box)
@@ -1544,7 +1977,7 @@ class CasinoWindow(_PanelWindow):
         speed_lay.setSpacing(4)
 
         speed_title = QLabel("скорость прокрутки")
-        speed_title.setStyleSheet(
+        themes.sset(speed_title, 
             "font-size: 12px; font-weight: bold; color: #FFE680; background: transparent; border: none;"
         )
         speed_lay.addWidget(speed_title)
@@ -1576,7 +2009,7 @@ class CasinoWindow(_PanelWindow):
 
         self.speed_hint_lbl = QLabel("")
         self.speed_hint_lbl.setWordWrap(True)
-        self.speed_hint_lbl.setStyleSheet(
+        themes.sset(self.speed_hint_lbl, 
             "font-size: 11px; font-weight: bold; color: #FF7B7B; background: transparent; border: none;"
         )
         self.speed_hint_lbl.hide()
@@ -1594,7 +2027,7 @@ class CasinoWindow(_PanelWindow):
         lay.addWidget(self.result_lbl)
 
         self.btn_spin = QPushButton("🎲 Крутить!")
-        self.btn_spin.setStyleSheet(
+        themes.sset(self.btn_spin, 
             "QPushButton { font-size: 14px; font-weight: bold; padding: 8px; color: #FFD700; "
             "background-color: #2b2b52; border: 1px solid #FFD700; border-radius: 6px; } "
             "QPushButton:hover { background-color: #3a3a70; } "
@@ -1605,7 +2038,7 @@ class CasinoWindow(_PanelWindow):
 
         self.next_lbl = QLabel("")
         self.next_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.next_lbl.setStyleSheet("font-size: 12px; color: #9999BB;")
+        themes.sset(self.next_lbl, "font-size: 12px; color: #9999BB;")
         lay.addWidget(self.next_lbl)
 
         self.spin_timer = QTimer(self)
@@ -1813,7 +2246,7 @@ class CasinoWindow(_PanelWindow):
         # Единые размеры шрифта: обычный 18, джекпоты 20 (чтобы текст не обрезался).
         if size > 16:
             size = 20 if size >= 26 else 18
-        self.result_lbl.setStyleSheet(
+        themes.sset(self.result_lbl, 
             f"font-size: {size}px; font-weight: bold; color: {color}; padding: 4px;"
         )
         self.result_lbl.setText(text)
@@ -1910,26 +2343,16 @@ class CasinoWindow(_PanelWindow):
             text, color, size = "😢 Не повезло... В следующий раз!", "#FF6B6B", 18
         elif prize in CASINO_BOOSTERS:
             mult, secs = CASINO_BOOSTERS[prize]
-            cur = pet.xp_multiplier
-            if cur >= mult and pet.booster_timer.isActive():
-                # Бустер не хуже выпавшего -> приз продлевает текущий.
-                bonus = CASINO_BOOSTER_BONUS_SEC[mult]
-                left = math.ceil(pet.booster_timer.remainingTime() / 1000)
-                pet.activate_booster(cur, left + bonus)
-                total = left + bonus
-                text = (
-                    f"⏱ x{mult} продлил бустер x{cur}: +{bonus // 60} мин!\n"
-                    f"Осталось: {total // 60}:{total % 60:02d}"
-                )
-                color, size = "#00E5FF", 18
+            had = pet.booster_timer.isActive()
+            pet.activate_booster(mult, secs)  # бустеры складываются: время не теряется
+            if prize == "джекпот x6 опыт (5 мин)":
+                text = "👑🌠 ДЖЕКПОТ! БУСТЕР x6 на 5 минут!! 🌠👑"
+                color, size = "#FF3CF7", 28
             else:
-                pet.activate_booster(mult, secs)
-                if prize == "джекпот x6 опыт (6 мин)":
-                    text = "👑🌠 ДЖЕКПОТ! БУСТЕР x6 на 6 минут!! 🌠👑"
-                    color, size = "#FF3CF7", 28
-                else:
-                    text = f"⚡ БУСТЕР x{mult} на {secs // 60} мин! Зарабатывай XP!"
-                    color, size = "#00E5FF", 18
+                text = f"БУСТЕР x{mult} на {secs // 60} мин! Зарабатывай XP!"
+                color, size = "#00E5FF", 18
+            if had:
+                text += "\n(объединён с текущим бустером)"
         elif prize in CASINO_XP_REWARD:
             xp = CASINO_XP_REWARD[prize]
             pet.add_xp(xp)
@@ -1946,6 +2369,14 @@ class CasinoWindow(_PanelWindow):
             else:
                 text, color, size = f"⭐ Небольшой выигрыш! +{xp} XP", "#7CFC00", 20
             text = pet.with_xp_progress(text)
+        elif prize == "заморозка":
+            pet.add_streak_freeze()
+            text = f"🧊 ЗАМОРОЗКА СЕРИИ! +1\nЗаморозок: {pet.streak_freezes} (прощает один пропуск дня)"
+            color, size = "#7FDBFF", 22
+            if pet.on_stats_refresh:
+                pet.on_stats_refresh()
+            if pet.on_toast:
+                pet.on_toast("🧊 Из казино выпала заморозка серии!")
         elif prize == "кейс":
             pet.cases += CASINO_CASE_REWARD
             if pet.on_stats_refresh:
@@ -1997,6 +2428,8 @@ class CasinoWindow(_PanelWindow):
             return "не повезло в казино 😢"
         if prize == "кейс":
             return "выиграл Кейс в казино 📦"
+        if prize == "заморозка":
+            return "выиграл заморозку серии в казино 🧊"
         if prize == "скин" and skin_id in SKINS_BY_ID:
             skin = SKINS_BY_ID[skin_id]
             return f"выиграл скин «{skin.title}» ({RARITIES[skin.rarity].title}) в казино 🎁"
@@ -2028,8 +2461,8 @@ class CasinoWindow(_PanelWindow):
         name = self.pet.user_name
         total = self.pet.golden_tangerines
         bubble_line = ""
-        if self.prize == "джекпот x6 опыт (6 мин)":
-            bubble_line = f"👑🌠 ДЖЕКПОТ! Бустер x6 на 6 минут, {name}!!!"
+        if self.prize == "джекпот x6 опыт (5 мин)":
+            bubble_line = f"👑🌠 ДЖЕКПОТ! Бустер x6 на 5 минут, {name}!!!"
         elif self.prize == "джекпот +1000 XP":
             bubble_line = self.pet.with_xp_progress(
                 f"💎 ДЖЕКПОТ! +1000 XP!! Ты невероятно удачлив, {name}!!!"
@@ -2092,7 +2525,9 @@ class GameController(QObject):
         self._pvp_out: dict[str, str] | None = None  # наш исходящий вызов, ждём ответ
         # Настройки лобби слов (помним между партиями, пока запущен Георг).
         self.word_lobby_settings: dict[str, object] = {
+            "turn_timeout": 60,  # секунд на ход; 0 — без таймера
             "georg": True,
+            "less_thinking": False,
             "max": 5,
             "template": "georg_last",
             "banned": set(),
@@ -2345,6 +2780,13 @@ class GameController(QObject):
             return
         self._start_round_game(CatchCursorGame, "catch")
 
+    def start_catch_mandarins(self) -> None:
+        if self.round_game is None and not self.is_busy() and self.controller.speak_gate(
+            "ты зовёшь меня ловить мандарины", self.start_catch_mandarins
+        ):
+            return
+        self._start_round_game(CatchMandarinsGame, "catch_mandarins")
+
     def start_hunt_game(self) -> None:
         if self.round_game is None and not self.is_busy() and self.controller.speak_gate(
             "ты зовёшь меня на охоту", self.start_hunt_game
@@ -2398,18 +2840,24 @@ class GameController(QObject):
         if win is not None:
             win.deleteLater()
 
-    def open_case(self) -> bool:
-        """Списывает 1 кейс и открывает окно с тремя наградами. False — кейса нет / окно уже открыто."""
+    def open_case(self, kind: str = "normal") -> bool:
+        """Списывает 1 кейс (обычный или золотой) и открывает окно с наградами. False — кейса нет / окно уже открыто."""
         if self.case_open_window is not None:
             self._raise(self.case_open_window)
             return False
-        if self.pet.cases <= 0:
-            self.ui.show_bubble("📦 Кейсов нет. Выполни все квесты дня или испытай удачу в казино!", duration_ms=3_500)
+        gold = kind == "gold"
+        if (self.pet.gold_cases if gold else self.pet.cases) <= 0:
+            self.ui.show_bubble(
+                "📦 Кейсов нет. Купи в магазине, выполни все квесты дня или испытай удачу в казино!", duration_ms=3_500
+            )
             return False
         from cases import CaseOpenWindow
 
-        win = CaseOpenWindow(self)  # награды определяются сразу: закрытие окна не даёт «переролла»
-        self.pet.cases -= 1
+        win = CaseOpenWindow(self, kind)  # награды определяются сразу и пишутся в сохранение (ничего не потеряется)
+        if gold:
+            self.pet.gold_cases -= 1
+        else:
+            self.pet.cases -= 1
         self.controller.save_state()
         if self.pet.on_stats_refresh:
             self.pet.on_stats_refresh()
@@ -2422,6 +2870,13 @@ class GameController(QObject):
         if self.cases_window is not None:
             self.cases_window.refresh()
         return True
+
+    def recover_pending_case(self) -> None:
+        """На старте: если прошлый кейс не открыли до конца (выход / вылет), выдаём оставшиеся награды."""
+        if self.pet.pending_case and self.case_open_window is None:
+            from cases import recover_pending
+
+            recover_pending(self.pet, self.ui, self.controller)
 
     def _on_case_open_closed(self) -> None:
         win = self.case_open_window

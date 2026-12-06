@@ -13,26 +13,31 @@
 
 from __future__ import annotations
 
+import themes
+
 import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable
 
-from PyQt6.QtCore import QObject, Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import QEvent, QObject, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QGuiApplication
 from PyQt6.QtWidgets import (
+    QButtonGroup,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
 
 from pet import get_cached_sprite
 from skins_data import RARITIES, SKINS
-from ui import GoldenTangerineIconWidget, available_geometry_for, clamp_to_screen
+from ui import GoldenTangerineIconWidget, GoldShimmerLabel, available_geometry_for, clamp_to_screen
 
 if TYPE_CHECKING:
     from GeorgDesktop import GeorgAppController
@@ -41,9 +46,17 @@ if TYPE_CHECKING:
 
 # --- Лоты ---
 
+GALLERY_CARD_W = 214  # ширина плитки в режиме «Галерея»
+SHOP_VIEWS = (
+    ("gallery", "🖼 Галерея"),
+    ("classic", "📜 Как в 2.1.1"),
+    ("list", "📋 Список"),
+)
 SPINS_PER_ZM = 3  # 1 ЗМ = 3 спина казино
 
-BOOSTER_MINUTES = 15  # длительность одной покупки бустера опыта
+BOOSTER_MINUTES = 12  # длительность одной покупки бустера опыта (было 15: теперь бустеры складываются, поэтому короче)
+CASE_PRICE_ZM = 9
+GOLD_CASE_PRICE_ZM = 19
 BOOSTER_MIN_MULT = 2
 BOOSTER_MAX_MULT = 4
 
@@ -78,6 +91,8 @@ class ShopLot:
     is_owned: Callable[["GeorgPetState"], bool] | None = None
     skin_id: str | None = None  # у скинов в иконке лота показывается georg_idle этого скина
     rarity_color: str | None = None  # цвет рамки иконки
+    category: str = ""  # заголовок раздела магазина: «📦 Кейсы», «🎰 Казино», «🚀 Бустеры», «🎨 Скины»
+    gold_shimmer: bool = False  # иконка на тёмно-золотом переливающемся фоне (золотой кейс)
 
     def unit_price(self, option: int = 0) -> int:
         if self.options and self.option_price is not None:
@@ -99,18 +114,28 @@ def _booster_price(mult: int) -> int:
 
 
 def _grant_booster(pet: "GeorgPetState", qty: int, mult: int) -> None:
-    secs = BOOSTER_MINUTES * 60 * qty
-    cur = pet.xp_multiplier
-    if cur >= mult and pet.booster_timer.isActive():
-        # Текущий бустер не хуже купленного -> покупка продлевает его (как в казино).
-        left = math.ceil(pet.booster_timer.remainingTime() / 1000)
-        pet.activate_booster(cur, left + secs)
-    else:
-        pet.activate_booster(mult, secs)
+    # Бустеры складываются: такой же множитель — время плюсуется, сильный включается сразу, слабый ждёт в запасе.
+    pet.activate_booster(mult, BOOSTER_MINUTES * 60 * qty)
+
+
+def _grant_cases(pet: "GeorgPetState", qty: int, option: int = 0) -> None:
+    pet.cases += qty
+
+
+def _grant_gold_cases(pet: "GeorgPetState", qty: int, option: int = 0) -> None:
+    pet.gold_cases += qty
+
+
+def _cases_reward_text(qty: int, option: int = 0) -> str:
+    return f"+{qty} {plural(qty, ('кейс', 'кейса', 'кейсов'))}"
+
+
+def _gold_cases_reward_text(qty: int, option: int = 0) -> str:
+    return f"+{qty} {plural(qty, ('золотой кейс', 'золотых кейса', 'золотых кейсов'))}"
 
 
 def _booster_reward_text(qty: int, mult: int) -> str:
-    return f"⚡ опыт x{mult} на {BOOSTER_MINUTES * qty} мин"
+    return f"Опыт x{mult} на {BOOSTER_MINUTES * qty} мин"
 
 
 def _make_skin_lot(skin) -> ShopLot:  # type: ignore[no-untyped-def]
@@ -134,10 +159,35 @@ def _make_skin_lot(skin) -> ShopLot:  # type: ignore[no-untyped-def]
         is_owned=lambda pet, sid=skin_id: sid in pet.owned_skins,
         skin_id=skin_id,
         rarity_color=rarity.color2,
+        category="🎨 Скины",
     )
 
 
 SHOP_LOTS: list[ShopLot] = [
+    ShopLot(
+        lot_id="case_normal",
+        emoji="📦",
+        title="Кейс",
+        description="Обычно 3 награды (редко 4–5): опыт, ЗМ, спины, бустеры, иногда скин. Редкая удача гарантирована.",
+        price_zm=CASE_PRICE_ZM,
+        price_text=f"{CASE_PRICE_ZM} ЗМ за кейс",
+        reward_text=_cases_reward_text,
+        grant=_grant_cases,
+        category="📦 Кейсы",
+    ),
+    ShopLot(
+        lot_id="case_gold",
+        emoji="📦",
+        title="Золотой кейс",
+        description="4–6 наград (больше — реже). Последние 1–2 прокачаны сильнее первых, а после нескольких золотых без удачи следующий гарантирует легендарную награду.",
+        price_zm=GOLD_CASE_PRICE_ZM,
+        price_text=f"{GOLD_CASE_PRICE_ZM} ЗМ за кейс · чуть круче обычного",
+        reward_text=_gold_cases_reward_text,
+        grant=_grant_gold_cases,
+        category="📦 Кейсы",
+        rarity_color="#FFD36B",
+        gold_shimmer=True,
+    ),
     ShopLot(
         lot_id="casino_spins",
         emoji="🎟",
@@ -147,12 +197,13 @@ SHOP_LOTS: list[ShopLot] = [
         price_text=f"1 ЗМ = {SPINS_PER_ZM} спина",
         reward_text=_spins_reward_text,
         grant=_grant_spins,
+        category="🎰 Казино",
     ),
     ShopLot(
         lot_id="xp_booster",
-        emoji="⚡",
+        emoji="🚀",
         title=f"Бустер опыта ({BOOSTER_MINUTES} мин)",
-        description="Множитель опыта на 15 минут. Выбери x2, x3 или x4 — чем выше, тем дороже.",
+        description=f"Множитель опыта на {BOOSTER_MINUTES} минут. Выбери x2, x3 или x4. Бустеры складываются: время не теряется.",
         price_zm=_booster_price(BOOSTER_MIN_MULT),
         price_text="x2 — 1 ЗМ · x3 — 2 ЗМ · x4 — 3 ЗМ",
         reward_text=_booster_reward_text,
@@ -162,6 +213,7 @@ SHOP_LOTS: list[ShopLot] = [
         option_caption="Множитель:",
         option_label=lambda m: f"x{m}",
         option_price=_booster_price,
+        category="🚀 Бустеры",
     ),
 ]
 # Скины: по лоту на каждый скин, у которого есть цена (классический выдан сразу).
@@ -200,10 +252,43 @@ QFrame#LotCard {
     background-color: #22223f; border: 1px solid #3d3d70; border-radius: 12px;
 }
 QFrame#LotCard:hover { border: 1px solid #6a6ab0; }
+QFrame#LotCard[compact="true"] QLabel#LotTitle { font-size: 14px; }
+QFrame#LotCard[compact="true"] QPushButton#StepBtn {
+    min-width: 26px; max-width: 26px; min-height: 26px; max-height: 26px;
+    border-radius: 13px; font-size: 15px;
+}
+QFrame#LotCard[compact="true"] QLabel#QtyValue {
+    font-size: 14px; min-width: 34px; padding: 1px 4px;
+}
+QFrame#LotCard[compact="true"] QLabel#QtyValue[optionValue="true"] {
+    font-size: 12px; min-width: 0px; padding: 1px 4px;
+}
+QFrame#LotCard[compact="true"] QPushButton#MaxBtn { padding: 3px 7px; font-size: 11px; }
+QFrame#LotCard[mode="list"] QLabel#LotDesc { font-size: 11px; }
+QFrame#LotCard[mode="list"] QLabel#Total,
+QFrame#LotCard[mode="list"] QLabel#TotalBad,
+QFrame#LotCard[mode="gallery"] QLabel#Total,
+QFrame#LotCard[mode="gallery"] QLabel#TotalBad { font-size: 12px; }
+QFrame#LotCard[mode="list"] QPushButton#BuyBtn { padding: 6px 10px; font-size: 13px; }
+QFrame#LotCard[mode="list"] QLabel#LotIconSm { font-size: 21px; }
+QFrame#LotCard[mode="gallery"] QLabel#LotIconSm { font-size: 29px; }
+QFrame#LotCard QLabel#LotIconGold { font-size: 33px; }
+QFrame#LotCard[mode="list"] QLabel#LotIconGold { font-size: 21px; }
+QFrame#LotCard[mode="gallery"] QLabel#LotIconGold { font-size: 29px; }
 QLabel#LotIcon {
     font-size: 34px; background-color: #2f2f5c; border: 2px solid #FFD700;
     border-radius: 12px; min-width: 64px; max-width: 64px; min-height: 64px; max-height: 64px;
 }
+QLabel#LotIconSm {
+    font-size: 22px; background-color: #2f2f5c; border: 2px solid #FFD700; border-radius: 10px;
+}
+QLabel#LotIconGold { border: 2px solid #E0B040; border-radius: 12px; }
+QPushButton#ModeBtn {
+    font-size: 12px; font-weight: bold; color: #E8E8F4; background-color: #2b2b52;
+    border: 1px solid #5a5a9a; border-radius: 10px; padding: 5px 12px;
+}
+QPushButton#ModeBtn:hover { background-color: #3a3a70; }
+QPushButton#ModeBtn:checked { color: #1a1a2e; background-color: #FFD700; border: 1px solid #FFEE88; }
 QLabel#LotTitle { font-size: 16px; font-weight: bold; color: #FFD700; }
 QLabel#LotDesc { font-size: 12px; color: #B8B8D8; }
 QLabel#PriceBadge {
@@ -256,6 +341,10 @@ QPushButton#NoBtn {
 }
 QPushButton#NoBtn:hover { background-color: #5a4a6a; }
 
+QLabel#CategoryHeader {
+    font-size: 15px; font-weight: bold; color: #FFD700; padding: 8px 2px 2px 2px;
+    border-bottom: 1px solid #3d3d70;
+}
 QLabel#Status { font-size: 13px; font-weight: bold; padding: 2px 4px; }
 QLabel#Hint { font-size: 11px; color: #77779A; }
 """
@@ -269,24 +358,38 @@ class LotCard(QFrame):
 
     buy_requested = pyqtSignal(object, int, int)  # (ShopLot, количество, вариант)
 
-    def __init__(self, lot: ShopLot, skins_dir: Path | None = None, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        lot: ShopLot,
+        skins_dir: Path | None = None,
+        parent: QWidget | None = None,
+        mode: str = "classic",
+    ) -> None:
+        """mode: classic — как в 2.1.1 (крупная карточка), list — компактная строка, gallery — плитка для сетки."""
         super().__init__(parent)
         self.setObjectName("LotCard")
         self.lot = lot
+        self.mode = mode
+        compact = mode != "classic"
+        self.setProperty("compact", compact)
+        self.setProperty("mode", mode)
         self.qty = 1
         self.option = lot.options[0] if lot.options else 0
         self.balance = 0
         self.owned = False
         self._locked = False
 
-        root = QVBoxLayout(self)
-        root.setContentsMargins(14, 12, 14, 12)
-        root.setSpacing(10)
-
-        top = QHBoxLayout()
-        top.setSpacing(12)
-        icon = QLabel(lot.emoji)
-        icon.setObjectName("LotIcon")
+        # --- Иконка ---
+        icon_size = {"classic": 64, "list": 42, "gallery": 56}.get(mode, 64)
+        if lot.gold_shimmer:  # золотой кейс: обычный 📦 на тёмно-золотом переливающемся фоне
+            icon: QLabel = GoldShimmerLabel(lot.emoji, radius=12 if not compact else 10)
+            icon.setObjectName("LotIconGold")
+            icon.setFixedSize(icon_size, icon_size)
+        else:
+            icon = QLabel(lot.emoji)
+            icon.setObjectName("LotIcon" if mode == "classic" else "LotIconSm")
+            if compact:
+                icon.setFixedSize(icon_size, icon_size)
         icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
         if lot.skin_id and skins_dir is not None:
             sprite_path = Path(skins_dir) / lot.skin_id / "georg_idle1.png"
@@ -294,13 +397,12 @@ class LotCard(QFrame):
                 screen = QGuiApplication.primaryScreen()
                 dpr = screen.devicePixelRatio() if screen else 1.0
                 icon.setText("")
-                icon.setPixmap(get_cached_sprite(Path(skins_dir), lot.skin_id, "georg_idle1.png", 56, dpr))
-            if lot.rarity_color:
-                icon.setStyleSheet(f"QLabel#LotIcon {{ border: 2px solid {lot.rarity_color}; }}")
-        top.addWidget(icon)
+                icon.setPixmap(get_cached_sprite(Path(skins_dir), lot.skin_id, "georg_idle1.png", min(56, icon_size - 6), dpr))
+        if lot.rarity_color:
+            obj = icon.objectName()
+            themes.sset(icon, f"QLabel#{obj} {{ border: 2px solid {lot.rarity_color}; }}")
 
-        info = QVBoxLayout()
-        info.setSpacing(3)
+        # --- Текстовые блоки ---
         title = QLabel(lot.title)
         title.setObjectName("LotTitle")
         desc = QLabel(lot.description)
@@ -308,29 +410,16 @@ class LotCard(QFrame):
         desc.setWordWrap(True)
         badge = QLabel(lot.price_text)
         badge.setObjectName("PriceBadge")
-        badge_row = QHBoxLayout()
-        badge_row.addWidget(badge)
-        badge_row.addStretch(1)
-        info.addWidget(title)
-        info.addWidget(desc)
-        info.addLayout(badge_row)
-        top.addLayout(info, 1)
-        root.addLayout(top)
+        if compact:
+            self.setToolTip(lot.description)
 
-        sep = QFrame()
-        sep.setObjectName("Sep")
-        sep.setFrameShape(QFrame.Shape.HLine)
-        root.addWidget(sep)
-
-        # Выбор варианта (множитель бустера и т.п.).
+        # --- Выбор варианта (множитель бустера и т.п.) ---
         self.opt_box: QWidget | None = None
         if lot.options:
             self.opt_box = QWidget()
             opt_row = QHBoxLayout(self.opt_box)
             opt_row.setContentsMargins(0, 0, 0, 0)
-            opt_row.setSpacing(8)
-            opt_caption = QLabel(lot.option_caption or "Вариант:")
-            opt_caption.setObjectName("QtyCaption")
+            opt_row.setSpacing(6 if compact else 8)
             self.btn_opt_minus = self._make_step_button("−")
             self.opt_lbl = QLabel("")
             self.opt_lbl.setObjectName("QtyValue")
@@ -338,19 +427,21 @@ class LotCard(QFrame):
             self.btn_opt_plus = self._make_step_button("+")
             self.btn_opt_minus.clicked.connect(lambda: self._step_option(-1))
             self.btn_opt_plus.clicked.connect(lambda: self._step_option(+1))
-            opt_row.addWidget(opt_caption)
-            opt_row.addStretch(1)
+            if not compact:
+                opt_caption = QLabel(lot.option_caption or "Вариант:")
+                opt_caption.setObjectName("QtyCaption")
+                opt_row.addWidget(opt_caption)
+                opt_row.addStretch(1)
+            self.opt_lbl.setProperty("optionValue", True)
             opt_row.addWidget(self.btn_opt_minus)
-            opt_row.addWidget(self.opt_lbl)
+            opt_row.addWidget(self.opt_lbl, 1 if compact else 0)
             opt_row.addWidget(self.btn_opt_plus)
-            root.addWidget(self.opt_box)
 
+        # --- Количество ---
         self.qty_box = QWidget()
         qty_row = QHBoxLayout(self.qty_box)
         qty_row.setContentsMargins(0, 0, 0, 0)
-        qty_row.setSpacing(8)
-        caption = QLabel("Количество:")
-        caption.setObjectName("QtyCaption")
+        qty_row.setSpacing(6 if compact else 8)
         self.btn_minus = self._make_step_button("−")
         self.qty_lbl = QLabel("1")
         self.qty_lbl.setObjectName("QtyValue")
@@ -362,29 +453,93 @@ class LotCard(QFrame):
         self.btn_minus.clicked.connect(lambda: self._step(-1))
         self.btn_plus.clicked.connect(lambda: self._step(+1))
         self.btn_max.clicked.connect(self._set_max)
-        qty_row.addWidget(caption)
-        qty_row.addStretch(1)
+        if not compact:
+            caption = QLabel("Количество:")
+            caption.setObjectName("QtyCaption")
+            qty_row.addWidget(caption)
+            qty_row.addStretch(1)
         qty_row.addWidget(self.btn_minus)
         qty_row.addWidget(self.qty_lbl)
         qty_row.addWidget(self.btn_plus)
         qty_row.addWidget(self.btn_max)
-        root.addWidget(self.qty_box)
         self.qty_box.setVisible(lot.max_qty > 1)  # у разовых лотов (скины) количества нет
 
-        bottom = QHBoxLayout()
-        bottom.setSpacing(10)
         self.total_lbl = QLabel("")
         self.total_lbl.setObjectName("Total")
         self.total_lbl.setWordWrap(True)
         self.buy_btn = QPushButton("🛒 Купить")
         self.buy_btn.setObjectName("BuyBtn")
         self.buy_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.buy_btn.clicked.connect(
-            lambda: self.buy_requested.emit(self.lot, self.qty, self.option)
-        )
-        bottom.addWidget(self.total_lbl, 1)
-        bottom.addWidget(self.buy_btn)
-        root.addLayout(bottom)
+        self.buy_btn.clicked.connect(lambda: self.buy_requested.emit(self.lot, self.qty, self.option))
+
+        # --- Раскладка по режиму ---
+        if mode == "list":
+            row = QHBoxLayout(self)
+            row.setContentsMargins(10, 6, 10, 6)
+            row.setSpacing(10)
+            row.addWidget(icon)
+            col = QVBoxLayout()
+            col.setSpacing(2)
+            col.addWidget(title)
+            desc.setWordWrap(False)
+            desc.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+            col.addWidget(desc)
+            if self.opt_box is not None:
+                col.addWidget(self.opt_box)
+            row.addLayout(col, 1)
+            row.addWidget(self.qty_box)
+            self.total_lbl.setMaximumWidth(170)
+            row.addWidget(self.total_lbl)
+            self.buy_btn.setMinimumWidth(96)
+            row.addWidget(self.buy_btn)
+        elif mode == "gallery":
+            self.setFixedWidth(GALLERY_CARD_W)
+            root = QVBoxLayout(self)
+            root.setContentsMargins(10, 10, 10, 10)
+            root.setSpacing(6)
+            root.addWidget(icon, alignment=Qt.AlignmentFlag.AlignHCenter)
+            title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            title.setWordWrap(True)
+            root.addWidget(title)
+            badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            badge.setWordWrap(True)
+            root.addWidget(badge)
+            if self.opt_box is not None:
+                root.addWidget(self.opt_box)
+            root.addWidget(self.qty_box)
+            self.total_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            root.addWidget(self.total_lbl)
+            root.addStretch(1)
+            root.addWidget(self.buy_btn)
+        else:  # classic — как в 2.1.1
+            root = QVBoxLayout(self)
+            root.setContentsMargins(14, 12, 14, 12)
+            root.setSpacing(10)
+            top = QHBoxLayout()
+            top.setSpacing(12)
+            top.addWidget(icon)
+            info = QVBoxLayout()
+            info.setSpacing(3)
+            badge_row = QHBoxLayout()
+            badge_row.addWidget(badge)
+            badge_row.addStretch(1)
+            info.addWidget(title)
+            info.addWidget(desc)
+            info.addLayout(badge_row)
+            top.addLayout(info, 1)
+            root.addLayout(top)
+            sep = QFrame()
+            sep.setObjectName("Sep")
+            sep.setFrameShape(QFrame.Shape.HLine)
+            root.addWidget(sep)
+            if self.opt_box is not None:
+                root.addWidget(self.opt_box)
+            root.addWidget(self.qty_box)
+            bottom = QHBoxLayout()
+            bottom.setSpacing(10)
+            bottom.addWidget(self.total_lbl, 1)
+            bottom.addWidget(self.buy_btn)
+            root.addLayout(bottom)
 
         self._refresh()
 
@@ -498,12 +653,16 @@ class ShopWindow(QWidget):
         self.setObjectName("ShopPanel")
         self.setWindowTitle("🏪 Магазин Георга")
         self.setWindowFlags(WINDOW_FLAGS)
-        self.setStyleSheet(SHOP_STYLE)
-        self.setMinimumSize(470, 520)
+        themes.sset(self, SHOP_STYLE)
+        self.setMinimumSize(470, 460)
 
         self._closed_emitted = False
         self._pending: tuple[ShopLot, int, int] | None = None
         self.cards: list[LotCard] = []
+        view = str(getattr(self.pet, "shop_view", "gallery"))
+        self.view_mode = view if view in dict(SHOP_VIEWS) else "gallery"
+        self._items: list[tuple[str, QWidget]] = []  # ("header"|"card", виджет) в порядке показа
+        self._grid_cols = 0
 
         root = QVBoxLayout(self)
         root.setContentsMargins(16, 14, 16, 12)
@@ -533,10 +692,10 @@ class ShopWindow(QWidget):
             bb.addWidget(GoldenTangerineIconWidget(texture, balance_box))
         else:
             fallback = QLabel("🍊")
-            fallback.setStyleSheet("font-size: 16px; background: transparent; border: none;")
+            themes.sset(fallback, "font-size: 16px; background: transparent; border: none;")
             bb.addWidget(fallback)
         self.balance_lbl = QLabel("0 ЗМ")
-        self.balance_lbl.setStyleSheet(
+        themes.sset(self.balance_lbl, 
             "font-size: 14px; font-weight: bold; color: #FFFFFF; background: transparent; border: none;"
         )
         bb.addWidget(self.balance_lbl)
@@ -548,25 +707,31 @@ class ShopWindow(QWidget):
         head.addWidget(self.spins_lbl)
         root.addLayout(head)
 
-        # Список лотов (с прокруткой — лотов будет больше).
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        scroll.setMinimumHeight(250)
-        holder = QWidget()
-        holder.setObjectName("LotsHolder")
-        holder.setStyleSheet("QWidget#LotsHolder { background: transparent; }")
-        lots_lay = QVBoxLayout(holder)
-        lots_lay.setContentsMargins(0, 0, 4, 0)
-        lots_lay.setSpacing(10)
-        for lot in SHOP_LOTS:
-            card = LotCard(lot, self.pet.skins_dir)
-            card.buy_requested.connect(self._on_buy_requested)
-            self.cards.append(card)
-            lots_lay.addWidget(card)
-        lots_lay.addStretch(1)
-        scroll.setWidget(holder)
-        root.addWidget(scroll, 1)
+        # Режим показа товаров: галерея / как в 2.1.1 / список (запоминается).
+        modes = QHBoxLayout()
+        modes.setSpacing(6)
+        self._mode_group = QButtonGroup(self)
+        self._mode_group.setExclusive(True)
+        for key, label in SHOP_VIEWS:
+            btn = QPushButton(label)
+            btn.setObjectName("ModeBtn")
+            btn.setCheckable(True)
+            btn.setChecked(key == self.view_mode)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.clicked.connect(lambda _c=False, k=key: self.set_view_mode(k))
+            self._mode_group.addButton(btn)
+            modes.addWidget(btn)
+        modes.addStretch(1)
+        root.addLayout(modes)
+
+        # Лоты (с прокруткой). Раскладка зависит от режима: сетка плиток или столбец карточек.
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.scroll.setMinimumHeight(250)
+        self.scroll.viewport().installEventFilter(self)  # ширина области решает число колонок в галерее
+        root.addWidget(self.scroll, 1)
+        self._build_lots()
 
         # Панель подтверждения (появляется после нажатия «Купить»).
         self.confirm_box = QFrame()
@@ -622,6 +787,88 @@ class ShopWindow(QWidget):
 
         self.refresh()
 
+    # --- Режимы показа ---
+
+    def set_view_mode(self, mode: str) -> None:
+        if mode not in dict(SHOP_VIEWS) or mode == self.view_mode and self.cards:
+            return
+        self.view_mode = mode
+        self.pet.shop_view = mode
+        self.shop.controller.save_state()
+        self._build_lots()
+        self.refresh()
+        if self._pending is not None:
+            self._lock_cards(True)
+
+    def _build_lots(self) -> None:
+        """Пересоздаёт карточки под текущий режим (галерея — сетка, остальные — столбец)."""
+        mode = self.view_mode
+        self.cards.clear()
+        self._items = []
+        holder = QWidget()
+        holder.setObjectName("LotsHolder")
+        themes.sset(holder, "QWidget#LotsHolder { background: transparent; }")
+        if mode == "gallery":
+            self._lots_lay = QGridLayout(holder)
+            self._lots_lay.setHorizontalSpacing(10)
+            self._lots_lay.setVerticalSpacing(10)
+            self._lots_lay.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignHCenter)
+        else:
+            self._lots_lay = QVBoxLayout(holder)
+            self._lots_lay.setSpacing(10 if mode == "classic" else 6)
+        self._lots_lay.setContentsMargins(0, 0, 4, 0)
+        last_category = None
+        for lot in SHOP_LOTS:
+            if lot.category and lot.category != last_category:
+                last_category = lot.category
+                header = QLabel(lot.category)
+                header.setObjectName("CategoryHeader")
+                self._items.append(("header", header))
+            card = LotCard(lot, self.pet.skins_dir, mode=mode)
+            card.buy_requested.connect(self._on_buy_requested)
+            self.cards.append(card)
+            self._items.append(("card", card))
+        if mode == "gallery":
+            self._grid_cols = 0
+            self._relayout_gallery(self._columns_for_width(self.scroll.viewport().width()))
+        else:
+            for _kind, widget in self._items:
+                self._lots_lay.addWidget(widget)
+            self._lots_lay.addStretch(1)
+        self.scroll.setWidget(holder)
+        self.setMinimumWidth({"classic": 470, "list": 640, "gallery": 2 * GALLERY_CARD_W + 70}.get(mode, 470))
+        if self.width() < self.minimumWidth():
+            self.resize(self.minimumWidth(), self.height())
+
+    @staticmethod
+    def _columns_for_width(width: int) -> int:
+        return max(2, min(4, (width + 10) // (GALLERY_CARD_W + 10)))
+
+    def _relayout_gallery(self, cols: int) -> None:
+        if cols == self._grid_cols or self.view_mode != "gallery":
+            return
+        self._grid_cols = cols
+        lay = self._lots_lay
+        for _kind, widget in self._items:
+            lay.removeWidget(widget)
+        row = col = 0
+        for kind, widget in self._items:
+            if kind == "header":
+                if col:
+                    row, col = row + 1, 0
+                lay.addWidget(widget, row, 0, 1, cols)
+                row += 1
+            else:
+                lay.addWidget(widget, row, col)
+                col += 1
+                if col >= cols:
+                    row, col = row + 1, 0
+
+    def eventFilter(self, obj, event) -> bool:
+        if obj is self.scroll.viewport() and event.type() == QEvent.Type.Resize and self.view_mode == "gallery":
+            self._relayout_gallery(self._columns_for_width(event.size().width()))
+        return super().eventFilter(obj, event)
+
     # --- Обновление ---
 
     def refresh(self) -> None:
@@ -634,7 +881,7 @@ class ShopWindow(QWidget):
                 card.set_owned(card.lot.is_owned(self.pet))
 
     def _set_status(self, text: str, color: str, ms: int = 6_000) -> None:
-        self.status_lbl.setStyleSheet(f"color: {color};")
+        themes.sset(self.status_lbl, f"color: {color};")
         self.status_lbl.setText(text)
         self._status_timer.start(ms)
 

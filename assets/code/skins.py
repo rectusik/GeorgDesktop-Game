@@ -7,12 +7,14 @@
 
 from __future__ import annotations
 
+import themes
+
 import math
 import random
 import time
 from typing import TYPE_CHECKING
 
-from PyQt6.QtCore import QObject, QPointF, QRectF, Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import QEvent, QObject, QPointF, QRectF, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import (
     QBrush,
     QColor,
@@ -26,7 +28,7 @@ from PyQt6.QtGui import (
     QPixmap,
     QRadialGradient,
 )
-from PyQt6.QtWidgets import QGridLayout, QLabel, QVBoxLayout, QWidget
+from PyQt6.QtWidgets import QFrame, QGridLayout, QLabel, QScrollArea, QVBoxLayout, QWidget
 
 from pet import get_cached_sprite
 from skins_data import RARITIES, SKINS, SkinDef, obtain_hint
@@ -42,7 +44,10 @@ CARD_W = 168
 CARD_H = 214
 FRAME_SIZE = 140  # квадрат рамки с картинкой внутри карточки
 SPRITE_SIZE = 112
-COLUMNS = 2
+COLUMNS_MAX = 4  # адаптивная сетка: 4 колонки, если окно достаточно широкое, иначе 3
+COLUMNS_MIN = 3
+GRID_SPACING = 14
+START_HEIGHT_RATIO = 0.8  # стартовая высота окна — не больше 80% от availableGeometry() экрана
 PREVIEW_FRAME = "georg_idle1.png"  # georg_idle каждого скина
 
 WINDOW_FLAGS = (
@@ -50,7 +55,13 @@ WINDOW_FLAGS = (
     | Qt.WindowType.WindowStaysOnTopHint
     | Qt.WindowType.WindowTitleHint
     | Qt.WindowType.WindowCloseButtonHint
+    | Qt.WindowType.WindowMaximizeButtonHint  # окно можно растянуть / развернуть
 )
+
+
+def grid_width(columns: int) -> int:
+    """Ширина сетки из N карточек."""
+    return columns * CARD_W + (columns - 1) * GRID_SPACING
 
 
 class SkinCard(QWidget):
@@ -344,7 +355,7 @@ class SkinGalleryWindow(QWidget):
         self.setWindowTitle("🎨 Выбрать скин")
         self.setWindowFlags(WINDOW_FLAGS)
         self.setObjectName("SkinGallery")
-        self.setStyleSheet(
+        themes.sset(self, 
             f"QWidget#SkinGallery {{ background-color: {BG_COLOR}; }} "
             "QLabel { color: #E8E8F4; background: transparent; }"
         )
@@ -354,23 +365,47 @@ class SkinGalleryWindow(QWidget):
         root.setSpacing(10)
 
         title = QLabel("🎨 Выбор скина")
-        title.setStyleSheet("font-size: 20px; font-weight: bold; color: #FFD700;")
+        themes.sset(title, "font-size: 20px; font-weight: bold; color: #FFD700;")
         root.addWidget(title)
 
         self.counter_lbl = QLabel("")
-        self.counter_lbl.setStyleSheet("font-size: 13px; font-weight: bold; color: #B8B8D8;")
+        themes.sset(self.counter_lbl, "font-size: 13px; font-weight: bold; color: #B8B8D8;")
         root.addWidget(self.counter_lbl)
 
-        grid = QGridLayout()
-        grid.setHorizontalSpacing(14)
-        grid.setVerticalSpacing(14)
+        # Сетка карточек в области с вертикальной прокруткой (на маленьких экранах не вылезает за край).
+        self._columns = COLUMNS_MAX
+        self.grid = QGridLayout()
+        self.grid.setHorizontalSpacing(GRID_SPACING)
+        self.grid.setVerticalSpacing(GRID_SPACING)
+        self.grid.setContentsMargins(0, 0, 0, 0)
+        self.grid.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignHCenter)
         self.cards: list[SkinCard] = []
-        for i, skin in enumerate(SKINS):
-            card = SkinCard(skin, self.pet, self)
+        grid_host = QWidget()
+        grid_host.setObjectName("SkinGridHost")
+        grid_host.setLayout(self.grid)
+        for skin in SKINS:  # SKINS уже отсортирован: common -> rare -> epic -> mythic -> legendary -> ultra
+            card = SkinCard(skin, self.pet, grid_host)
             card.clicked.connect(self._on_card_clicked)
             self.cards.append(card)
-            grid.addWidget(card, i // COLUMNS, i % COLUMNS)
-        root.addLayout(grid)
+        self._layout_cards(self._columns)
+
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        themes.sset(
+            self.scroll,
+            "QScrollArea { background: transparent; border: none; } "
+            "QWidget#SkinGridHost { background: transparent; } "
+            "QScrollBar:vertical { background: #1c1c20; width: 12px; margin: 0; } "
+            "QScrollBar::handle:vertical { background: #4a4a56; border-radius: 5px; min-height: 30px; } "
+            "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; } "
+            "QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }",
+        )
+        self.scroll.setWidget(grid_host)
+        self.scroll.viewport().installEventFilter(self)  # ширина области прокрутки решает, 3 или 4 колонки
+        root.addWidget(self.scroll, 1)
 
         self.status_lbl = QLabel("")
         self.status_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -388,6 +423,53 @@ class SkinGalleryWindow(QWidget):
         self._anim_timer.timeout.connect(self._tick)
 
         self.refresh()
+        self._apply_initial_geometry(root)
+
+    # --- Адаптивная сетка и размер окна ---
+
+    def _layout_cards(self, columns: int) -> None:
+        """Раскладывает карточки по сетке в N колонок (перекладывает, если число колонок изменилось)."""
+        for card in self.cards:
+            self.grid.removeWidget(card)
+        for i, card in enumerate(self.cards):
+            self.grid.addWidget(card, i // columns, i % columns)
+        self._columns = columns
+
+    def _columns_for_width(self, viewport_w: int) -> int:
+        return COLUMNS_MAX if viewport_w >= grid_width(COLUMNS_MAX) else COLUMNS_MIN
+
+    def _apply_initial_geometry(self, root: QVBoxLayout) -> None:
+        """Стартовый размер: все 4 колонки, высота — по содержимому, но не больше 80% высоты экрана."""
+        geo = available_geometry_for(self.ctrl.ui.frameGeometry().center())
+        margins = root.contentsMargins()
+        scrollbar_w = 14  # запас под вертикальную полосу прокрутки
+        min_w = grid_width(COLUMNS_MIN) + margins.left() + margins.right() + scrollbar_w
+        full_w = grid_width(COLUMNS_MAX) + margins.left() + margins.right() + scrollbar_w
+        width = min(full_w, max(min_w, geo.width() - 40))
+
+        rows = -(-len(self.cards) // COLUMNS_MAX)
+        content_h = rows * CARD_H + max(0, rows - 1) * GRID_SPACING
+        chrome_h = (
+            margins.top() + margins.bottom()
+            + self.counter_lbl.sizeHint().height() + 28  # заголовок
+            + self.status_lbl.minimumHeight()
+            + root.spacing() * 3
+        )
+        title_bar = 40  # рамка и заголовок окна ОС: их высота тоже входит в 80%
+        max_h = max(320, int(geo.height() * START_HEIGHT_RATIO) - title_bar)
+        height = min(content_h + chrome_h, max_h)
+
+        self.setMinimumSize(min(min_w, geo.width()), min(280, max_h))
+        self.resize(width, height)
+
+    def eventFilter(self, obj, event) -> bool:
+        # Размер области прокрутки известен только после раскладки (и после появления полосы прокрутки),
+        # поэтому колонки пересчитываем по её собственным событиям Resize, а не по resizeEvent окна.
+        if obj is self.scroll.viewport() and event.type() == QEvent.Type.Resize:
+            columns = self._columns_for_width(event.size().width())
+            if columns != self._columns:
+                self._layout_cards(columns)
+        return super().eventFilter(obj, event)
 
     # --- Обновление ---
 
@@ -407,7 +489,7 @@ class SkinGalleryWindow(QWidget):
             card.advance(dt)
 
     def _set_status(self, text: str, color: str, ms: int = 4_000) -> None:
-        self.status_lbl.setStyleSheet(f"font-size: 13px; font-weight: bold; color: {color};")
+        themes.sset(self.status_lbl, f"font-size: 13px; font-weight: bold; color: {color};")
         self.status_lbl.setText(text)
         self._status_timer.start(ms)
 
@@ -471,8 +553,7 @@ class SkinsController(QObject):
             return
         win = SkinGalleryWindow(self)
         win.closed.connect(self._on_closed)
-        self.window = win
-        win.adjustSize()
+        self.window = win  # размер окна задаёт сама галерея (_apply_initial_geometry)
         self._place_near_pet(win)
         win.show()
 

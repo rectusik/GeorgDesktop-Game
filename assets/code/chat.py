@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+import themes
+
 import html
 import time
 from typing import TYPE_CHECKING
@@ -80,7 +82,7 @@ class ChatWindow(QWidget):
             | Qt.WindowType.WindowStaysOnTopHint
             | Qt.WindowType.Tool
         )
-        self.setStyleSheet(STYLE)
+        themes.sset(self, STYLE)
         self.resize(680, 440)
 
         root = QVBoxLayout(self)
@@ -93,7 +95,7 @@ class ChatWindow(QWidget):
         hl = QHBoxLayout(self.header)
         hl.setContentsMargins(12, 4, 4, 4)
         self.title = QLabel("💬 Чат")
-        self.title.setStyleSheet("font-weight: bold; color: #FFFFFF;")
+        themes.sset(self.title, "font-weight: bold; color: #FFFFFF;")
         hl.addWidget(self.title)
         hl.addStretch(1)
         self.btn_close = QPushButton("✖")
@@ -115,7 +117,7 @@ class ChatWindow(QWidget):
         right = QVBoxLayout()
         right.setContentsMargins(10, 8, 10, 10)
         self.channel_title = QLabel("")
-        self.channel_title.setStyleSheet("font-weight: bold; font-size: 11pt; color: #FFFFFF;")
+        themes.sset(self.channel_title, "font-weight: bold; font-size: 11pt; color: #FFFFFF;")
         right.addWidget(self.channel_title)
         self.view = QTextBrowser()
         right.addWidget(self.view, 1)
